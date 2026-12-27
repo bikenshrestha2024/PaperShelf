@@ -62,8 +62,8 @@ jobs:
         run: |
           set -eu
           sha256sum PaperShelf.exe > SHA256SUMS.txt
-          gh release create v2.1.0 PaperShelf.exe SHA256SUMS.txt --target "$GITHUB_SHA" --title "PaperShelf 2.1 for Windows x64" --notes "Download PaperShelf.exe and run on 64-bit Windows. Python is bundled. This executable is unsigned. Start with Copy checked to folder and review matches before renaming. Automatic matching sends detected DOIs or document titles to Crossref when enabled. English OCR uses Tesseract locally for scanned papers. Check detected fields before renaming."
+          gh release create v3.0.0 PaperShelf.exe SHA256SUMS.txt --target "$GITHUB_SHA" --title "PaperShelf 3.0 for Windows x64" --notes "Download PaperShelf.exe and run on 64-bit Windows. Python is bundled. This executable is unsigned. Start with Copy checked to folder and review matches before renaming. Automatic matching sends detected DOIs or document titles to Crossref, OpenAlex and Semantic Scholar when enabled. English OCR uses Tesseract locally for scanned papers. New in 3.0: local library, undo for new in-place renames, deep scanning, automatic retries, PDF preview, status filters and duplicate review. Check metadata before renaming."
           mkdir verify
-          curl -fLsS --retry 4 --retry-all-errors "https://github.com/$GH_REPO/releases/download/v2.1.0/PaperShelf.exe" -o verify/PaperShelf.exe
+          curl -fLsS --retry 4 --retry-all-errors "https://github.com/$GH_REPO/releases/download/v3.0.0/PaperShelf.exe" -o verify/PaperShelf.exe
           cmp PaperShelf.exe verify/PaperShelf.exe
           cat SHA256SUMS.txt
