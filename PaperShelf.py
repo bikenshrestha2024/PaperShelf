@@ -35,7 +35,7 @@ from openpyxl.utils import get_column_letter
 
 @lru_cache(maxsize=256)
 def crossref(endpoint):
-    req=http.Request("https://api.crossref.org/works"+endpoint,headers={"User-Agent":"PaperShelf/3.0"})
+    req=http.Request("https://api.crossref.org/works"+endpoint,headers={"User-Agent":"PaperShelf/3.1"})
     with http.urlopen(req,timeout=12) as f:
         return json.load(f)["message"]
 
@@ -271,7 +271,7 @@ def external_records(provider,title):
     else:
         url="https://api.semanticscholar.org/graph/v1/paper/search?"+urlencode(
             {"query":title[:220],"limit":5,"fields":"title,year,authors,externalIds,journal,venue"})
-    req=http.Request(url,headers={"User-Agent":"PaperShelf/3.0"})
+    req=http.Request(url,headers={"User-Agent":"PaperShelf/3.1"})
     if provider=="Semantic Scholar" and os.getenv("SEMANTIC_SCHOLAR_API_KEY"):
         req.add_header("x-api-key",os.environ["SEMANTIC_SCHOLAR_API_KEY"])
     with http.urlopen(req,timeout=9) as f: data=json.load(f)
@@ -316,7 +316,7 @@ def fallback(r,titles,ds,body):
             if str(getattr(e,"code",""))=="429": cooldown[provider]=time.monotonic()+60
             r["Notes"]=r.get("Notes","")+" "+provider+" unavailable ("+str(getattr(e,"code","network"))+")."
 
-def scan(path,online,ocr=True):
+def scan_paper(path,online,ocr=True):
     r=quick_scan(path,online,ocr)
     if r.get("Use"):
         r["Provider"]="Crossref"
@@ -441,7 +441,7 @@ def restore_batch(items,batch):
     return failures
 
 def needs_review(r):
-    return not r.get("Duplicate") and r["Status"] not in ("Reviewed","Copied","Restored","Renamed") and (not r.get("Provider") or r["Status"].startswith(("Review","Multiple","Failed")))
+    return r["Status"]!="Missing file" and not r.get("Duplicate") and r["Status"] not in ("Reviewed","Copied","Restored","Renamed") and (not r.get("Provider") or r["Status"].startswith(("Review","Multiple","Failed")))
 
 def render_page(path,n,width):
     import pypdfium2 as pdfium
@@ -455,6 +455,264 @@ def render_page(path,n,width):
         return image,len(doc)
 
 
+
+# Standard designations collected from the cover, filename and catalogue.
+orgs={"NBC":"Department of Urban Development and Building Construction, Nepal",
+      "IS":"Bureau of Indian Standards","ACI":"American Concrete Institute",
+      "ASTM":"ASTM International","ASCE":"American Society of Civil Engineers"}
+def standard(text):
+    s=re.sub(r"[–—−_]","-",text.upper())
+    s=re.sub(r"\bNEPAL (?:NATIONAL )?BUILDING CODE\b","NBC",s)
+    s=re.sub(r"\bINDIAN STANDARD(?: CODE)?\b","IS",s)
+    s=re.sub(r"\bI\.\s*S\.\s*","IS ",s)
+    s=re.sub(r"\bASCE\s*/\s*SEI","ASCE",s)
+    s=re.sub(r"\bACI\s*/\s*TMS","ACI",s)
+    match=re.search(r"(?<![A-Z0-9])(NBC|IS|ACI|ASTM|ASCE)\s*[-:]?\s*(?:NO\.?\s*)?([A-Z]?\s*\d{1,5}(?:\.\d+)?[A-Z]{0,2}(?:\s*/\s*[A-Z]?\d+M)?)(?![A-Z0-9])(?:\s*[-(]?\s*PART\s*[-:]?\s*(\d+)\s*\)?)?(?:\s*[:/-]\s*((?:19|20)\d\d|\d\d)(?!\d)|\s+((?:19|20)\d\d)\b)?",s)
+    if not match: return "","",""
+    family,num,part,ed,yr=match.groups()
+    num=re.sub(r"\s+","",num)
+    if family=="IS" and (not num.isdigit() or len(num)<3 or not re.search(r"\bIS\s*[-:]?\s*"+num+r"\b",s)): return "","",""
+    if family=="NBC" and not re.fullmatch(r"\d{3}",num): return "","",""
+    ed=ed or yr or ""
+    year=ed if len(ed)==4 else ""
+    label=family+" "+num+(" (Part "+part+")" if part else "")+((":" if family in ("IS","NBC") else "-")+ed if ed else "")
+    return label,family,year
+
+def tag_standard(r,cover=""):
+    name=Path(r["Source"]).stem
+    found=standard(name)
+    if not found[0]:
+        for line in (cover[:1200]+"\n"+r.get("Title","")).splitlines()[:28]:
+            if re.match(r"(?i)^\s*(?:(?:nepal|indian|standard|code|designation|national|building|of|practice|for)\b[\s:.-]*)*(?:NBC|IS\b|IS\d|ACI|ASTM|ASCE|Nepal (?:National )?Building Code|Indian Standard)",line):
+                found=standard(line)
+                if found[0]: break
+    if not found[0] and re.match(r"(?i)^456[_-]2000(?:\D|$)",name):
+        found=standard("IS 456:2000")
+    label,family,year=found
+    if not label: return
+    if r.get("Provider")=="Manual": return
+    if r.get("DOI") and not r.get("Unverified") and not standard(r.get("Title",""))[0]: return
+    r["Standard"]=label
+    if r.get("Imported") and r["Status"] in ("Renamed","Copied","Reviewed","Restored"): return
+    r.update(Type="report",Publisher=orgs[family],Authors=orgs[family],Year=year or r["Year"])
+    if not plausible(r["Title"]) or re.match(r"(?i)^(fig(?:ure)?\.?|table|plate)\s*\d|^.{0,3}\d.*[|;]",r["Title"]) or r["Title"]==name:
+        r["Title"]=label
+    if r["Status"] not in ("Renamed","Copied","Restored","Missing file"):
+        r.update(Status="Review standard",Use=False)
+
+def read_cover(path):
+    with path.open("rb") as f:
+        pdf=PdfReader(f,strict=False)
+        return (pdf.pages[0].extract_text() or "")[:8000]
+
+def scan(path,online,ocr=True):
+    try: cover=read_cover(path)
+    except Exception: cover=""
+    hit=standard(path.stem)[0] or standard(cover[:180])[0]
+    r=scan_paper(path,online and not hit,ocr)
+    r["SearchText"]=cover
+    tag_standard(r,cover+"\n"+r.get("Excerpt",""))
+    return r
+
+def library_search(r,q,scope):
+    if not q.strip(): return True
+    keys={"Author":["Authors"],"Topic":["Title","Journal","Standard","SearchText","Excerpt","Source"],
+          "Code":["Standard"]}.get(scope,fields+["Standard","Source","Location","SearchText","Excerpt"])
+    text=" ".join(str(r.get(k,"")) for k in keys)
+    tokens=re.sub(r"[\W_]+"," ",unicodedata.normalize("NFKD",text.casefold()).encode("ascii","ignore").decode())
+    if re.search(r"\bfvds?\b|\bfluid viscous dampers?\b",tokens): text+=" FVD fluid viscous damper"
+    body=norm(text)
+    return any(all(norm(word) in body for word in part.split()) for part in q.split(",") if part.strip())
+
+def local_pdf(value):
+    p=Path(value)
+    if not p.is_absolute() or p.suffix.lower()!=".pdf" or ".." in p.parts or str(p).startswith(("\\\\","//")) or ":" in p.name:
+        raise ValueError("Expected an absolute local PDF path")
+    return p
+
+def load_catalogue(path,existing):
+    wb=load_workbook(path,read_only=True,data_only=True,keep_links=False)
+    items=[]
+    problems=[]
+    known={Path(r["Location"]):r for r in existing}
+    try:
+        sheet=wb["Papers"] if "Papers" in wb.sheetnames else wb.active
+        data=sheet.iter_rows(values_only=True)
+        cols=[str(v).strip() for v in next(data)]
+        if not {"Source","Location","Status","Title","Authors","Year","DOI"}<=set(cols):
+            raise ValueError("Select a PaperShelf Catalogue.xlsx with Source and Location columns.")
+        for n,values in enumerate(data,2):
+            if not any(values): continue
+            a={k:str(v or "").strip() for k,v in zip(cols,values)}
+            try:
+                src=local_pdf(a["Source"])
+                loc=local_pdf(a["Location"])
+                r={k:a.get(k,"") for k in fields+["Detected","OCR","Provider","Notes","Standard"]}
+                r.update(Source=str(src),Location=str(loc),Status=a["Status"],Use=False,Imported=True)
+                if loc.is_file() and not loc.is_symlink():
+                    with loc.open("rb") as f:
+                        if b"%PDF-" not in f.read(1024): raise ValueError("Not a PDF")
+                        f.seek(0)
+                        r["Digest"]=hashlib.file_digest(f,"sha256").hexdigest()
+                else: r.update(Status="Missing file")
+                if a["Status"]=="Renamed" and src!=loc and src.parent==loc.parent and r.get("Digest"):
+                    r["Legacy"]=str(src)
+                    r["LegacyLocation"]=str(loc)
+                if loc in known:
+                    prior=known[loc]
+                    if r.get("Legacy") and prior.get("Digest")==r["Digest"]:
+                        prior["Legacy"]=str(src)
+                        prior["LegacyLocation"]=str(loc)
+                    continue
+                r["Type"]=r["Type"] or "article-journal"
+                if r["Status"] in ("Review OCR","OCR unreadable"): r["Unverified"]=True
+                tag_standard(r)
+                items.append(r)
+                known[loc]=r
+            except Exception as e: problems.append(f"Row {n} — {e}")
+    finally: wb.close()
+    return items,problems
+
+def legacy_rows(records):
+    eligible=[]
+    occupied=[]
+    used=set()
+    for r in records:
+        if not r.get("Legacy") or r["Location"]!=r.get("LegacyLocation",r["Location"]): continue
+        before=local_pdf(r["Legacy"])
+        now=local_pdf(r["Location"])
+        if before==now: continue
+        if before.parent!=now.parent or before.exists() or before in used or not now.is_file() or now.is_symlink() or not r.get("Digest"):
+            occupied.append(str(now))
+            continue
+        eligible.append([str(before),str(now),r["Digest"]])
+        used.add(before)
+    return eligible,occupied
+
+def citation_files(dest,records):
+    refs=[r for r in records if r["Title"]]
+    if not refs: raise ValueError("No titles available for citations")
+    for style in styles:
+        entries=[cite(r,style) for r in refs]
+        if style in ("IEEE","Vancouver"):
+            entries=[(f"[{i}] " if style=="IEEE" else f"{i}. ")+re.sub(r"^\[1\]\s*","",s) for i,s in enumerate(entries,1)]
+        (dest/(style+".txt")).write_text("\n\n".join(entries),encoding="utf-8-sig")
+    (dest/"Zotero.json").write_text(json.dumps([csl(r,i) for i,r in enumerate(refs,1)],ensure_ascii=False,indent=2),encoding="utf8")
+    return len(refs)
+
+def md_grid(data):
+    if not data or len(data)<2: return ""
+    size=max(map(len,data))
+    if size<2: return ""
+    def row(values):
+        return "| "+" | ".join(str(v or "").strip().replace("\n"," ").replace("|",r"\|") for v in list(values)+[""]*(size-len(values)))+" |"
+    return "\n".join([row(data[0]),row(["---"]*size),*(row(x) for x in data[1:])])
+
+def ocr_layout(path,n):
+    from tesserocr import PyTessBaseAPI,PSM,RIL,iterate_level
+    pic,_=render_page(path,n,2150)
+    with PyTessBaseAPI(path=str(Path(__file__).resolve().parent/"tessdata"),lang="eng",psm=PSM.SPARSE_TEXT) as api:
+        api.SetImage(pic)
+        api.Recognize()
+        it=api.GetIterator()
+        cells=[]
+        if it:
+            for line in iterate_level(it,RIL.TEXTLINE):
+                try:
+                    val=(line.GetUTF8Text(RIL.TEXTLINE) or "").strip()
+                    x,y,x1,y1=line.BoundingBox(RIL.TEXTLINE)
+                    if val: cells.append(((y+y1)//2,x,val))
+                except (RuntimeError,TypeError): pass
+    groups=[]
+    for y,x,v in sorted(cells):
+        if not groups or y-groups[-1][0]>14: groups.append((y,[]))
+        groups[-1][1].append((x,v))
+    text=[]
+    block=[]
+    tables=[]
+    for _,group in groups+[(0,[])]:
+        values=[v for x,v in sorted(group)]
+        if values: text.append("   ".join(values))
+        if block and (len(values)!=len(block[0]) or len(values)<2):
+            if len(block)>=2: tables.append(md_grid(block))
+            block=[]
+        if len(values)>=2: block.append(values)
+    return "\n".join(text),tables
+
+
+def markdown_pdf(dest,r,num,ocr=True,images=True):
+    import pdfplumber
+    path=local_pdf(r["Location"])
+    if not unchanged(path,r.get("Digest")): raise ValueError("File changed or missing")
+    key=f"paper-{num:04}"
+    out=dest/(key+".md")
+    title=r["Title"] or path.stem
+    issues=[]
+    searchable=[]
+    with pdfplumber.open(path) as doc, out.open("w",encoding="utf8") as f:
+        f.write(f"# {title}\n\n{cite(r,'APA')}\n\nSource file · {path.name}\n\n")
+        if r.get("Standard"): f.write("Standard · "+r["Standard"]+"\n\n")
+        for n,page in enumerate(doc.pages):
+            f.write(f"## Page {n+1}\n\n")
+            try:
+                raw=page.extract_text() or ""
+                tables=[md_grid(t) for t in page.extract_tables()]
+                captions=[s.strip() for s in raw.splitlines() if re.match(r"(?i)^\s*(?:fig(?:ure)?\.?|table|plate)\s*\d+",s)]
+                visual=bool(page.images or captions or len(page.curves)>5 or len(page.lines)>10)
+                scanned=len(norm(raw))<45
+                labels=""
+                if ocr and (scanned or visual):
+                    try:
+                        words,grids=ocr_layout(path,n)
+                        if scanned:
+                            raw=words or raw
+                            if not words: issues.append(f"Page {n+1} — OCR found no text")
+                        else:
+                            existing=norm(raw)
+                            labels="\n".join(t for t in words.splitlines() if norm(t) and norm(t) not in existing)
+                        if not any(tables): tables=grids
+                    except Exception as err: issues.append(f"Page {n+1} — OCR failed ({err})")
+                f.write((raw or "_No readable text extracted._")+"\n\n")
+                searchable.append(raw+" "+labels)
+                for j,table in enumerate(filter(None,tables),1):
+                    f.write(f"### Extracted table {n+1}.{j}\n\n{table}\n\n")
+                if captions: f.write("### Captions\n\n"+"\n\n".join(captions)+"\n\n")
+                if labels: f.write("### Additional OCR text and figure labels\n\n"+labels+"\n\n")
+                if images and (scanned or visual):
+                    folder=dest/key
+                    folder.mkdir(exist_ok=True)
+                    pic,_=render_page(path,n,1350)
+                    target=folder/f"page-{n+1}.png"
+                    pic.save(target)
+                    f.write(f"![Page {n+1} for visual verification]({key}/{target.name})\n\n")
+            except Exception as err:
+                issues.append(f"Page {n+1} — {err}")
+                f.write("_Page extraction incomplete. Check the original PDF._\n\n")
+            finally: page.close()
+    r["SearchText"]=" ".join(" ".join(searchable).split())[:500000]
+    return out,issues
+
+def bundle(folder,records,mode,ocr=True,images=True):
+    dest=Path(tempfile.mkdtemp(prefix="PaperShelf "+mode+" "+datetime.now().strftime("%Y-%m-%d " ),dir=folder))
+    if mode=="Citations":
+        count=citation_files(dest,records)
+        return f"Saved {count} references in four styles and CSL JSON. Skipped {len(records)-count} without titles.\n{dest}"
+    index=["# PaperShelf library","", "Extracted text, OCR and table boundaries may contain errors. Check the original before using numerical values.",""]
+    warnings=[]
+    done=0
+    for i,r in enumerate(records,1):
+        events.put(("progress",f"Markdown {i} of {len(records)}   /   {Path(r['Location']).name}"))
+        try:
+            file,notes=markdown_pdf(dest,r,i,ocr,images)
+            index.append(f"- [{r['Title'] or file.stem}]({file.name})")
+            warnings.extend(file.name+" — "+s for s in notes)
+            done+=1
+        except Exception as err: warnings.append(Path(r["Location"]).name+" — "+str(err))
+    if warnings: index.extend(["","## Extraction warnings","",*warnings])
+    (dest/"Index.md").write_text("\n".join(index),encoding="utf8")
+    return f"Saved {done} of {len(records)} papers. {len(warnings)} warnings in Index.md.\n{dest}"
+
+
 def csl(r,key):
     x={"id":str(key),"type":r["Type"] or "article-journal","title":r["Title"],"author":[]}
     for p in r["Authors"].split(";"):
@@ -464,6 +722,9 @@ def csl(r,key):
     if re.fullmatch(r"\d{4}",r["Year"]): x["issued"]={"date-parts":[[int(r["Year"])]]}
     for k,v in zip(fields[3:9],["DOI","container-title","volume","issue","page","publisher"]):
         if r[k] and not (k=="DOI" and r.get("Unverified")): x[v]=r[k]
+    if r.get("Standard"):
+        x["number"]=r["Standard"]
+        if r["Authors"] in orgs.values(): x["author"]=[{"literal":r["Authors"]}]
     return x
 
 @lru_cache(maxsize=2048)
@@ -498,6 +759,8 @@ def filename(r,pattern,keep):
     if ";" in r["Authors"]: a+=" et al."
     parts={"Author":a,"Year":r["Year"] or "n.d.","Title":r["Title"],"DOI":r["DOI"]}
     s=" - ".join(parts[k] for k in pattern.split(" - ") if parts[k])
+    if r.get("Standard"):
+        s=r["Title"] if standard(r["Title"])[0] else r["Standard"]+(" - "+r["Title"] if r["Title"] else "")
     s=re.sub(r'[<>:"/\\|?*\x00-\x1f]'," ",s)
     s=" ".join(s.split()).strip(". ") or "Paper"
     m=re.search(r"(?i)(?:^|[\s_-])(L\d{2,})$",Path(r["Source"]).stem)
@@ -545,7 +808,7 @@ def catalogue(rows,folder):
         return "'"+x if isinstance(x,str) and x.lstrip().startswith(("=","+","-","@")) else x
     with (dest/"Catalogue.csv").open("w",newline="",encoding="utf-8-sig") as f:
         w=csv.writer(f)
-        cols=["Title","Authors","Year","Journal","DOI","Status","Duplicate","Location","Source","Proposed","Volume","Issue","Pages","Publisher","Type","Detected","OCR","Provider","Notes"]
+        cols=["Title","Authors","Year","Journal","DOI","Status","Duplicate","Location","Source","Proposed","Volume","Issue","Pages","Publisher","Type","Detected","OCR","Provider","Notes","Standard"]
         w.writerow(cols+list(styles))
         sheet.append(cols+list(styles))
         for n,r in enumerate(rows,2):
@@ -563,7 +826,7 @@ def catalogue(rows,folder):
     for i,c in enumerate(sheet[1],1):
         c.fill=PatternFill("solid",fgColor="143949")
         c.font=Font(color="FFFFFF",bold=True)
-        sheet.column_dimensions[get_column_letter(i)].width=[52,38,11,34,30,22,24,55,50,50,12,12,16,25,22,32,20,25,42,68,68,68,68][i-1]
+        sheet.column_dimensions[get_column_letter(i)].width=[52,38,11,34,30,22,24,55,50,50,12,12,16,25,22,32,20,25,42,27,68,68,68,68][i-1]
     sheet.row_dimensions[1].height=24
     sheet.freeze_panes="B2"
     sheet.auto_filter.ref=sheet.dimensions
@@ -653,6 +916,30 @@ if "--check" in sys.argv:
         assert probe["Provider"]=="Semantic Scholar" and probe["Use"]
         external_records=saved_provider
 
+        for s,code in [("Nepal National Building Code NBC 105:2020","NBC 105:2020"),("IS 1893 (Part 1):2016","IS 1893 (Part 1):2016"),("ACI 318-19","ACI 318-19"),("ASTM C39/C39M-21","ASTM C39/C39M-21"),("ASCE/SEI 7-22","ASCE 7-22")]:
+            assert standard(s)[0]==code,(s,standard(s))
+        paper=dict(sample,Authors="Kolozvari, Krisztian",Title="Shear-wall tests with fluid viscous dampers")
+        assert library_search(paper,"kolozvari","Author") and library_search(paper,"shear wall","Topic") and library_search(paper,"FVD","Topic")
+        assert not library_search(paper,"damper","Author")
+        legacy=d/"legacy.xlsx"
+        wb=Workbook()
+        ws=wb.active
+        ws.title="Papers"
+        ws.append(["Title","Authors","Year","Journal","DOI","Status","Duplicate","Location","Source","Proposed","Volume","Issue","Pages","Publisher","Type","Detected","OCR"])
+        ws.append(["Shear wall","Smith, Alice",2020,"","","Renamed","",str(scanned),str(d/"prior.pdf"),scanned.name])
+        ws.append(["Copy","A",2020,"","","Copied","",str(src),str(d/"other.pdf"),src.name])
+        wb.save(legacy)
+        items,errors=load_catalogue(legacy,[])
+        assert len(items)==2 and not errors and scanned.exists(),errors
+        batch,blocked=legacy_rows(items)
+        assert len(batch)==1 and not blocked
+        assert not restore_batch(items,batch) and (d/"prior.pdf").exists()
+        assert not restore_batch(items,[[str(scanned),str(d/"prior.pdf"),items[0]["Digest"]]])
+        assert citation_files(d,[paper,demo])==2 and "[2]" in (d/"IEEE.txt").read_text(encoding="utf8")
+        file,errors=markdown_pdf(d,items[0],1)
+        assert not errors and "Structural Safety" in file.read_text(encoding="utf8"),errors
+        assert "| --- | --- |" in md_grid([["A","B"],["1","2"]])
+
     checks=[s+": "+cite(demo,s) for s in styles]
     assert all("sample paper" in x.lower() for x in checks),checks
 
@@ -698,7 +985,8 @@ def close_app():
     persist()
     root.destroy()
 def visible(r):
-    return {"All papers":True,"Checked":r["Use"],"Needs review":needs_review(r),
+    if not library_search(r,search.get(),search_scope.get()): return False
+    return {"All papers":True,"Standards":bool(r.get("Standard")),"Imported":bool(r.get("Imported")),"Checked":r["Use"],"Needs review":needs_review(r),
             "Duplicates":bool(r.get("Duplicate")),"Matched":bool(r.get("Provider")),
             "Processed":r["Status"] in ("Renamed","Copied"),"OCR":bool(r.get("OCR"))}[view.get()]
 def filter_rows(*_):
@@ -828,6 +1116,86 @@ def review_duplicates():
     compare()
 
 
+
+def import_xlsx():
+    name=fd.askopenfilename(title="Import a trusted PaperShelf catalogue",filetypes=[("Excel catalogue","*.xlsx")])
+    if not name: return
+    view.set("All papers")
+    search.set("")
+    def work():
+        items,errors=load_catalogue(name,rows)
+        for row in items: events.put(("row",row))
+        return (f"Imported {len(items)} new records. Existing paths were merged or skipped. "
+                f"{sum(r['Status']=='Missing file' for r in items)} missing PDFs. {len(errors)} invalid rows.\n"
+                "No files renamed. Use Restore 2.1 to review original names.\n"+"\n".join(errors[:4]))
+    task(work)
+
+def restore_old():
+    batch,skips=legacy_rows(rows)
+    if not batch: return mb.showinfo("Restore 2.1",f"No eligible imported renames. {len(skips)} conflicts or missing files.")
+    win=tk.Toplevel(root)
+    win.title("Restore original PDF names")
+    win.transient(root)
+    win.grab_set()
+    ttk.Label(win,text=f"{len(batch)} eligible   /   {len(skips)} unavailable. Select files below. Ctrl or Shift selects multiple rows.",padding=10).pack()
+    ttk.Label(win,text="Version 2.1 did not record file fingerprints. Verify these paths. Changes after import will be skipped.").pack()
+    box=ttk.Frame(win)
+    box.pack(fill="both",expand=True,padx=10,pady=10)
+    listing=tk.Listbox(box,width=110,height=13,selectmode="extended",exportselection=False,font=("Segoe UI",10))
+    for direction,side,axis in [("horizontal","bottom","x"),("vertical","right","y")]:
+        scroll=ttk.Scrollbar(box,orient=direction,command=getattr(listing,axis+"view"))
+        scroll.pack(side=side,fill=axis)
+        listing.configure(**{axis+"scrollcommand":scroll.set})
+    listing.pack(fill="both",expand=True)
+    for before,after,_ in batch: listing.insert("end",f"{Path(after).name}    →    {Path(before).name}     |     {Path(after).parent}")
+    def restore():
+        selected=[batch[i] for i in listing.curselection()]
+        if not selected: return mb.showinfo("Restore","Select at least one row.",parent=win)
+        if not mb.askyesno("Restore",f"Restore {len(selected)} filenames in place? Confirm the displayed names are correct.",parent=win): return
+        win.destroy()
+        def work():
+            remaining=selected.copy()
+            failures=restore_batch(rows,remaining)
+            reverse=[[after,before,digest] for before,after,digest in selected if [before,after,digest] not in remaining]
+            if reverse: history.append(reverse)
+            return f"Restored {len(reverse)} filenames. Skipped {len(failures)}. Undo rename reverses this restore.\n"+"\n".join(failures[:4])
+        task(work)
+    controls=ttk.Frame(win)
+    controls.pack(pady=8)
+    button(controls,"Select all eligible",lambda:listing.selection_set(0,"end"))
+    button(controls,"Restore selected",restore,True)
+    button(controls,"Cancel",win.destroy)
+
+def export_dialog():
+    win=tk.Toplevel(root)
+    win.title("Bulk export")
+    win.transient(root)
+    win.grab_set()
+    sets={"Search results":[r for r in rows if visible(r)],"Checked":[r for r in rows if r["Use"]],"Entire library":rows}
+    scope=tk.StringVar(value="Search results")
+    images=tk.BooleanVar(value=True)
+    recognize=tk.BooleanVar(value=ocr_enabled.get())
+    for s,group in sets.items():
+        ttk.Radiobutton(win,variable=scope,value=s,text=f"{s}  ({len(group)})").pack(anchor="w",padx=16,pady=4)
+    ttk.Separator(win).pack(fill="x",pady=5)
+    ttk.Label(win,text="Citations include APA, IEEE, MLA, Vancouver and Zotero CSL JSON.").pack(padx=14)
+    ttk.Label(win,text="Markdown reads all pages locally. Verify extracted tables and figure labels.",padding=8).pack()
+    ttk.Checkbutton(win,text="OCR scanned pages and figures (slower)",variable=recognize).pack(anchor="w",padx=14)
+    ttk.Checkbutton(win,text="Include page images for visual checks",variable=images).pack(anchor="w",padx=14)
+    def run(mode):
+        records=list(sets[scope.get()])
+        if not records: return mb.showinfo("Export","No papers in this selection.",parent=win)
+        d=fd.askdirectory(title="Save export in",parent=win)
+        if not d: return
+        ocr,pics=recognize.get(),images.get()
+        win.destroy()
+        task(lambda:bundle(d,records,mode,ocr,pics))
+    controls=ttk.Frame(win)
+    controls.pack(pady=14)
+    button(controls,"Export citations",lambda:run("Citations"),True)
+    button(controls,"Export Markdown",lambda:run("Markdown"),True)
+
+
 def frame():
     x=ttk.Frame(root)
     x.pack(fill="x",padx=16,pady=4)
@@ -857,7 +1225,7 @@ def select(*args):
     r=rows[i]
     preview.configure(state="normal")
     preview.delete("1.0","end")
-    for name,value in [("New name",r["Proposed"]),("Original",Path(r["Source"]).name),("File",r["Location"]),("Authors",r["Authors"]),("DOI",("Unverified   " if r.get("Unverified") else "")+r["DOI"] or ("Unverified   "+r.get("Detected",""))),("Status",r["Status"]),("Provider",r.get("Provider","Local")),("Notes",r.get("Notes","")),("OCR",r.get("OCR","Off / not needed")),("Scan text",r.get("Excerpt",""))]:
+    for name,value in [("New name",r["Proposed"]),("Original",Path(r["Source"]).name),("File",r["Location"]),("Authors",r["Authors"]),("Standard",r.get("Standard","")),("DOI",("Unverified   " if r.get("Unverified") else "")+r["DOI"] or ("Unverified   "+r.get("Detected",""))),("Status",r["Status"]),("Provider",r.get("Provider","Local")),("Notes",r.get("Notes","")),("OCR",r.get("OCR","Off / not needed")),("Scan text",r.get("Excerpt",""))]:
         preview.insert("end",name+"\t","key")
         preview.insert("end",value+"\n")
     preview.configure(state="disabled")
@@ -880,7 +1248,11 @@ def poll():
                 duplicates(rows)
                 refresh(len(rows)-1)
                 if len(rows)==1: tree.selection_set('0')
-            elif k=="replace": rows[v[0]]=v[1]
+            elif k=="replace":
+                i,new=v
+                for key in ("Legacy","LegacyLocation","Imported"):
+                    if key in rows[i] and new.get("Digest")==rows[i].get("Digest"): new[key]=rows[i][key]
+                rows[i]=new
             elif k=="progress": status.set(v)
             else:
                 busy=False
@@ -889,7 +1261,7 @@ def poll():
                 status.set(v)
                 persist()
                 if k=="error": mb.showerror("PaperShelf",v)
-                elif v.startswith("Saved"): mb.showinfo("PaperShelf",v)
+                elif v.startswith(("Saved","Imported","Restored")): mb.showinfo("PaperShelf",v)
     except queue.Empty: pass
     root.after(100,poll)
 def add(folder):
@@ -899,6 +1271,7 @@ def add(folder):
         paths=sorted(p for p in Path(d).glob("*.pdf") if p.is_file())
     else: paths=list(map(Path,fd.askopenfilenames(filetypes=[("PDF papers","*.pdf")])))
     view.set("All papers")
+    search.set("")
     filter_rows()
     seen={Path(r[k]) for r in rows for k in ("Source","Location")}
     paths=[p for p in paths if p not in seen]
@@ -952,6 +1325,9 @@ def edit(*args):
         except Exception as e: mb.showerror("Crossref",str(e),parent=win)
     ttk.Button(win,text="Search Crossref by title",command=find_title).grid(row=12,column=0,pady=8)
     ttk.Label(win,text="Detected DOI candidates   "+r.get("Detected","")[:65]).grid(row=12,column=1)
+    ttk.Label(win,text="Standard ID").grid(row=13,column=0,pady=8)
+    inputs["Standard"]=tk.StringVar(value=r.get("Standard",""))
+    ttk.Entry(win,textvariable=inputs["Standard"],width=72).grid(row=13,column=1,padx=10)
     def accept():
         if not inputs["Title"].get().strip(): return mb.showwarning("Title","Enter the title.",parent=win)
         r.update({k:v.get().strip() for k,v in inputs.items()},Use=True,Status="Reviewed",Unverified=False)
@@ -1021,7 +1397,7 @@ def find_next(*_):
     start=current()
     for offset in range(len(rows)):
         i=((start+1 if start is not None else 0)+offset)%len(rows)
-        if visible(rows[i]) and term in " ".join(str(v) for v in rows[i].values()).casefold():
+        if visible(rows[i]):
             tree.selection_set(str(i))
             tree.see(str(i))
             return
@@ -1030,11 +1406,12 @@ head=tk.Frame(root,bg="#103647")
 head.pack(fill="x")
 counts=tk.StringVar(value="0 papers")
 tk.Label(head,text="PaperShelf",bg="#103647",fg="white",font=("Segoe UI",18,"bold"),pady=9).pack(side="left",padx=18)
-tk.Label(head,text="LIBRARY    /    3.0",bg="#103647",fg="#93ded2",font=("Segoe UI",10,"bold")).pack(side="left")
+tk.Label(head,text="LIBRARY    /    3.1",bg="#103647",fg="#93ded2",font=("Segoe UI",10,"bold")).pack(side="left")
 tk.Label(head,textvariable=counts,bg="#103647",fg="white",font=("Segoe UI",10)).pack(side="right",padx=18)
 bar=frame()
 button(bar,"Add PDFs",lambda:add(False),True)
 button(bar,"Add folder",lambda:add(True))
+button(bar,"Import Excel",import_xlsx)
 button(bar,"Clear library",clear)
 ttk.Checkbutton(bar,text="Auto OCR (English)",variable=ocr_enabled).pack(side="left",padx=6)
 ttk.Checkbutton(bar,text="Online lookup (DOI / title)",variable=online).pack(side="left",padx=12)
@@ -1045,21 +1422,27 @@ combo.pack(side="left")
 combo.bind("<<ComboboxSelected>>",redraw)
 ttk.Checkbutton(bar,text="Keep L numbers",variable=keep,command=redraw).pack(side="left",padx=12)
 search=tk.StringVar()
-ttk.Label(bar,text="Find").pack(side="left",padx=6)
-entry=ttk.Entry(bar,textvariable=search,width=21)
+search_scope=tk.StringVar(value="All fields")
+scope_box=ttk.Combobox(bar,textvariable=search_scope,values=["All fields","Author","Topic","Code"],width=10,state="readonly")
+scope_box.pack(side="left",padx=4)
+scope_box.bind("<<ComboboxSelected>>",filter_rows)
+search.trace_add("write",filter_rows)
+entry=ttk.Entry(bar,textvariable=search,width=22)
 entry.pack(side="left")
 entry.bind("<Return>",find_next)
 button(bar,"Next",find_next)
+button(bar,"Reset",lambda:search.set(""))
 root.bind("<Control-f>",lambda e:entry.focus_set())
 bar=frame()
 ttk.Label(bar,text="Show  ").pack(side="left")
-filters=ttk.Combobox(bar,textvariable=view,values=["All papers","Needs review","Matched","Duplicates","Checked","Processed","OCR"],state="readonly",width=16)
+filters=ttk.Combobox(bar,textvariable=view,values=["All papers","Needs review","Matched","Duplicates","Checked","Processed","OCR","Standards","Imported"],state="readonly",width=16)
 filters.pack(side="left",padx=5)
 filters.bind("<<ComboboxSelected>>",filter_rows)
 button(bar,"Retry unresolved",retry)
 button(bar,"Review duplicates",review_duplicates)
 button(bar,"Undo rename",undo)
-ttk.Label(bar,text="Drag column edges to resize").pack(side="right")
+button(bar,"Restore 2.1",restore_old)
+button(bar,"Bulk export",export_dialog,True)
 bottom=ttk.Frame(root)
 bottom.pack(side="bottom",fill="x",padx=16,pady=10)
 preview=tk.Text(bottom,height=4,wrap="word",font=("Segoe UI",10),tabs=(px(100),),bg="#e5eff3",fg="#163449",padx=10,pady=5,relief="flat",state="disabled")
@@ -1135,6 +1518,7 @@ else:
         try:
             rows,history=read_state(state_path)
             for r in rows:
+                if not r.get("Standard"): tag_standard(r)
                 if not Path(r["Location"]).is_file(): r.update(Status="Missing file",Use=False)
             redraw()
             status.set(f"Reopened {len(rows)} papers. Library saved locally. Online lookup uses Crossref, OpenAlex and Semantic Scholar.")
