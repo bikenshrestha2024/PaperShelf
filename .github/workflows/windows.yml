@@ -1,0 +1,38 @@
+name: Build PaperShelf for Windows
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install build dependencies
+        run: python -m pip install "pypdf[crypto]>=6,<8" "pyinstaller>=6.12,<7" "citeproc-py>=0.8,<1" citeproc-py-styles
+      - name: Verify source
+        run: |
+          python PaperShelf.py --check checks.txt
+          Get-Content checks.txt
+      - name: Build executable
+        run: python -m PyInstaller --onefile --windowed --collect-all citeproc --collect-all citeproc_styles PaperShelf.py
+      - name: Test packaged application
+        run: |
+          $proc = Start-Process -FilePath .\dist\PaperShelf.exe -ArgumentList '--check packaged.txt' -PassThru -Wait
+          if ($proc.ExitCode -ne 0) { throw 'Executable checks failed' }
+          Get-Content packaged.txt
+          Get-FileHash dist\PaperShelf.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PaperShelf-Windows-x64
+          path: dist/PaperShelf.exe
+          if-no-files-found: error
