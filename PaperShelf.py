@@ -78,6 +78,22 @@ def csl(r,key):
 @lru_cache(maxsize=2048)
 def reference(data,style):
     try:
+        if style=="Vancouver":
+            item=json.loads(data)
+            names=[]
+            for person in item.get("author",[]):
+                initials="".join(w[0].upper() for w in re.findall(r"[^\W\d_]+",person.get("given","")))
+                names.append(person.get("literal") or (person.get("family","")+" "+initials).strip())
+            authors=", ".join(names[:6])+(", et al" if len(names)>6 else "")
+            title=item.get("title","")
+            journal=item.get("container-title") or item.get("publisher","")
+            year=str(item.get("issued",{}).get("date-parts",[[""]])[0][0])
+            volume=item.get("volume","")
+            issue=item.get("issue","")
+            pages=item.get("page","")
+            details=year+(";" if year and (volume or issue) else "")+volume+("("+issue+")" if issue else "")+(":"+pages if pages else "")
+            suffix="doi: "+item["DOI"] if item.get("DOI") else ""
+            return " ".join(v if v.endswith((".","?","!")) else v+"." for v in [authors,title,journal,details,suffix] if v)
         st=CitationStylesStyle(str(get_style_filepath(styles[style])),validate=False)
         b=CitationStylesBibliography(st,CiteProcJSON([json.loads(data)]),formatter.plain)
         b.register(Citation([CitationItem("1")]))
