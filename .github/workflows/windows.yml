@@ -36,3 +36,26 @@ jobs:
           name: PaperShelf-Windows-x64
           path: dist/PaperShelf.exe
           if-no-files-found: error
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PaperShelf-Windows-x64
+      - name: Publish and verify the Windows download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          sha256sum PaperShelf.exe > SHA256SUMS.txt
+          gh release create v1.0.0 PaperShelf.exe SHA256SUMS.txt --target "$GITHUB_SHA" --title "PaperShelf 1.0 for Windows x64" --notes "Download PaperShelf.exe and run on 64-bit Windows. Python is bundled. This executable is unsigned. Start with Copy checked to folder and review matches before renaming. Automatic matching sends detected DOIs to Crossref when enabled. Scans without selectable text require manual entry."
+          mkdir verify
+          curl -fLsS --retry 4 --retry-all-errors "https://github.com/$GH_REPO/releases/download/v1.0.0/PaperShelf.exe" -o verify/PaperShelf.exe
+          cmp PaperShelf.exe verify/PaperShelf.exe
+          cat SHA256SUMS.txt
