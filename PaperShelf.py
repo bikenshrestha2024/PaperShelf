@@ -35,7 +35,7 @@ from openpyxl.utils import get_column_letter
 
 @lru_cache(maxsize=256)
 def crossref(endpoint):
-    req=http.Request("https://api.crossref.org/works"+endpoint,headers={"User-Agent":"PaperShelf/2.0"})
+    req=http.Request("https://api.crossref.org/works"+endpoint,headers={"User-Agent":"PaperShelf/2.1"})
     with http.urlopen(req,timeout=12) as f:
         return json.load(f)["message"]
 
@@ -84,6 +84,7 @@ def identify(r,front,ds):
 
 def candidates(text):
     text=text.replace("\u00ad","").replace("\u200b","")
+    text=re.sub(r"\b10\s*\.\s*(\d{4,9})\s*/\s*",r"10.\1/",text)
     joined=re.sub(r"(?i)(10\.\d{4,9}/[\w./-]*?)\s*(?:\.\s+|\s+\.)(\d+)",r"\1.\2",text)
     joined=re.sub(r"(?i)(10\.\d{4,9}/)\s+",r"\1",joined)
     return list(dict.fromkeys(doi(m[0]).lower() for m in doi_re.finditer(joined)))
@@ -101,7 +102,92 @@ def duplicates(rows):
         if key: hashes.setdefault(key,i+1)
         if d: ids.setdefault(d,i+1)
 
-def scan(path,online):
+def ocr_page(path,index):
+    import pypdfium2 as pdfium
+    from PIL import ImageOps
+    from tesserocr import PyTessBaseAPI, PSM, RIL, iterate_level
+    with pdfium.PdfDocument(str(path)) as doc:
+        page=doc[index]
+        width,height=page.get_size()
+        bitmap=page.render(scale=min(300/72,3500/max(width,height)),grayscale=True)
+        image=ImageOps.autocontrast(bitmap.to_pil().copy())
+        bitmap.close()
+        page.close()
+    data=str(Path(__file__).resolve().parent/"tessdata")
+    best=[]
+    best_score=-1
+    with PyTessBaseAPI(path=data,lang="eng",psm=PSM.AUTO) as api:
+        for angle in (0,180,90,270):
+            view=image.rotate(angle,expand=True) if angle else image
+            api.SetImage(view)
+            api.Recognize()
+            lines=[]
+            it=api.GetIterator()
+            if it:
+                for line in iterate_level(it,RIL.TEXTLINE):
+                    try:
+                        value=(line.GetUTF8Text(RIL.TEXTLINE) or "").strip()
+                        x,y,right,bottom=line.BoundingBox(RIL.TEXTLINE)
+                        if value: lines.append((value,y,bottom-y))
+                    except (RuntimeError,TypeError): continue
+            score=api.MeanTextConf() if lines else 0
+            if score>best_score: best,best_score=lines,score
+            if score>=68 or (not lines and image.getextrema()[0]>230): break
+    return best,best_score
+
+def byline(line):
+    line=re.sub(r"^(?:by|authors?)\s*:?\s+","",line,flags=re.I)
+    line=re.sub(r"[\d*†‡¹²³]+","",line)
+    if re.search(r"@|https?|university|institute|faculty|journal|department|abstract|received|copyright|published|school of|engineering|laboratory|keywords|volume",line,re.I):
+        return ""
+    names=[]
+    for part in re.split(r"\s*(?:[,;&]|\band\b)\s*",line):
+        words=part.strip().split()
+        if not words: continue
+        if not 2<=len(words)<=6 or not all(w[0].isupper() or w in ("van","de","der","da","von") for w in words): return ""
+        names.append(words[-1]+", "+" ".join(words[:-1]))
+    return "; ".join(names)
+
+def scan_fields(lines):
+    possible=[]
+    for i,(s,y,h) in enumerate(lines[:22]):
+        if re.match(r"^(abstract|keywords|introduction)\b",s,re.I): break
+        if len(norm(s))<9 or re.search(r"doi\b|https?://|www\.|issn|copyright|journal of|published|university|volume\b|^vol\.|^by\b|@|10\.\d{4,}/",s,re.I): continue
+        possible.append((h*(1+min(len(s),65)/120)/(1+i*.03),i))
+    if not possible: return "",""
+    idx=max(possible)[1]
+    start=end=idx
+    valid={i for _,i in possible}
+    def related(n,m):
+        s,y,h=lines[n]
+        return (abs(h-lines[idx][2])<=lines[idx][2]*.28 and
+                abs(y-lines[m][1])<2.4*lines[idx][2] and not re.search(r",.*\band\b|^authors?\b",s,re.I))
+    while start-1 in valid and idx-start<2 and related(start-1,start): start-=1
+    while end+1 in valid and end-start<3 and related(end+1,end):
+        if byline(lines[end+1][0]) and re.search(r"\band\b|,|;",lines[end+1][0]): break
+        end+=1
+    title=" ".join(t[0] for t in lines[start:end+1])
+    authors=""
+    for s,_,_ in lines[end+1:end+6]:
+        if re.match("abstract|keywords|introduction",s,re.I): break
+        authors=byline(s)
+        if authors: break
+    return title,authors
+
+def read_scan(path,count):
+    best=None
+    for i in range(min(count,2)):
+        lines,confidence=ocr_page(path,i)
+        text="\n".join(t[0] for t in lines)
+        title,authors=scan_fields(lines)
+        years=re.findall(r"\b(?:19|20)\d{2}\b",text[:1800])
+        rank=bool(title)+2*bool(authors)+bool(years)+2*bool(candidates(text[:2500]))
+        if best is None or rank>best[0]:
+            best=(rank,text,title,authors,confidence,i+1)
+        if title and (authors or candidates(text[:2500])): break
+    return best[1:]
+
+def scan(path,online,ocr=True):
     r=dict.fromkeys(fields,"")
     r.update(Source=str(path),Location=str(path),Status="Review",Type="article-journal",Use=False)
     try:
@@ -111,22 +197,43 @@ def scan(path,online):
             pdf=PdfReader(f,strict=False)
             info=pdf.metadata or {}
             title=clean(info.get("/Title"))
-            text=pdf.pages[0].extract_text() or ""
+            authors=clean(info.get("/Author"))
+            try: text=pdf.pages[0].extract_text() or ""
+            except Exception: text=""
+            if ocr and len(norm(text))<70:
+                r["OCR"]="Started"
+                recovered,heading,names,score,page=read_scan(path,len(pdf.pages))
+                r["OCR"]=f"Page {page} ({score}%)"
+                if recovered:
+                    text=recovered+"\n"+text
+                    title=heading or title
+                    authors=names or authors
+                    r["Excerpt"]=recovered[:2500]
             lines=[s.strip() for s in text.splitlines() if len(s.strip())>12]
             if not title or title.lower().startswith(("untitled","microsoft word")):
                 title=next((s for s in lines[:18] if len(s)>28 and not re.search(r"doi|https?://|copyright|abstract|issn",s,re.I)),"")
             years=re.findall(r"\b(?:19|20)\d{2}\b",text[:1600])
+            if r.get("OCR"):
+                date_text=doi_re.sub("",text)
+                years=re.findall(r"(?i)(?:published|copyright|©|publication date)[^\n]{0,32}?\b((?:19|20)\d{2})\b",date_text) or re.findall(r"\b(?:19|20)\d{2}\b",date_text[:2000])
             front=re.split(r"(?im)^\s*(?:references|bibliography)\s*$",text)[0]
             extras=[str(info.get(k,"")) for k in ("/doi","/DOI","/Subject")]
             for link in (pdf.pages[0]["/Annots"] if "/Annots" in pdf.pages[0] else []) or []:
                 try: extras.append(str(link.get_object()["/A"]["/URI"]))
                 except Exception: pass
             ds=candidates(front+"\n"+"\n".join(extras))
-            r.update(Title=title,Authors=clean(info.get("/Author")),Year=years[0] if years else "",DOI="",Detected="; ".join(ds))
+            r.update(Title=title,Authors=authors,Year=years[0] if years else "",DOI="",Detected="; ".join(ds))
         if online: identify(r,front,ds)
         elif not text.strip(): r["Status"]="No text / scan"
         else: r["Status"]="Offline review"
-    except Exception as e: r["Status"]="Review: "+str(e)[:95]
+        if r.get("OCR"):
+            if not r["DOI"] and len(ds)==1:
+                r["DOI"]=ds[0]
+                r["Unverified"]=True
+            if score<60 or not r["Use"]:
+                r.update(Use=False,Status="Review OCR" if text.strip() else "OCR unreadable")
+            else: r["Status"]="OCR "+r["Status"]
+    except Exception as e: r["Status"]=("OCR error: " if r.get("OCR") else "Review: ")+str(e)[:95]
     return r
 
 def csl(r,key):
@@ -137,7 +244,7 @@ def csl(r,key):
         x["author"].append({"family":fam.strip(),"given":given.strip()} if sep else {"literal":fam})
     if re.fullmatch(r"\d{4}",r["Year"]): x["issued"]={"date-parts":[[int(r["Year"])]]}
     for k,v in zip(fields[3:9],["DOI","container-title","volume","issue","page","publisher"]):
-        if r[k]: x[v]=r[k]
+        if r[k] and not (k=="DOI" and r.get("Unverified")): x[v]=r[k]
     return x
 
 @lru_cache(maxsize=2048)
@@ -216,7 +323,7 @@ def catalogue(rows,folder):
         return "'"+x if isinstance(x,str) and x.lstrip().startswith(("=","+","-","@")) else x
     with (dest/"Catalogue.csv").open("w",newline="",encoding="utf-8-sig") as f:
         w=csv.writer(f)
-        cols=["Title","Authors","Year","Journal","DOI","Status","Duplicate","Location","Source","Proposed","Volume","Issue","Pages","Publisher","Type","Detected"]
+        cols=["Title","Authors","Year","Journal","DOI","Status","Duplicate","Location","Source","Proposed","Volume","Issue","Pages","Publisher","Type","Detected","OCR"]
         w.writerow(cols+list(styles))
         sheet.append(cols+list(styles))
         for n,r in enumerate(rows,2):
@@ -227,14 +334,14 @@ def catalogue(rows,folder):
                 cell.data_type="s"
                 cell.alignment=Alignment(vertical="top",wrap_text=True)
                 if n%2==0: cell.fill=PatternFill("solid",fgColor="EDF6F6")
-                if j==8 or (j==5 and doi(v)==v and v):
+                if j==8 or (j==5 and doi(v)==v and v and not r.get("Unverified")):
                     cell.hyperlink=Path(v).absolute().as_uri() if j==8 else "https://doi.org/"+quote(v,safe="/")
                     cell.font=Font(color="006C79",underline="single")
             sheet.row_dimensions[n].height=80
     for i,c in enumerate(sheet[1],1):
         c.fill=PatternFill("solid",fgColor="143949")
         c.font=Font(color="FFFFFF",bold=True)
-        sheet.column_dimensions[get_column_letter(i)].width=[52,38,11,34,30,22,24,55,50,50,12,12,16,25,22,32,68,68,68,68][i-1]
+        sheet.column_dimensions[get_column_letter(i)].width=[52,38,11,34,30,22,24,55,50,50,12,12,16,25,22,32,20,68,68,68,68][i-1]
     sheet.row_dimensions[1].height=24
     sheet.freeze_panes="B2"
     sheet.auto_filter.ref=sheet.dimensions
@@ -268,6 +375,21 @@ if "--check" in sys.argv:
         cat=catalogue([sample],d)
         assert json.loads((cat/"Zotero.json").read_text(encoding="utf-8"))[0]["title"]=="Sample paper"
         assert str(renamed) in (cat/"Catalogue.csv").read_text(encoding="utf-8-sig")
+        from PIL import Image, ImageDraw, ImageFont
+        im=Image.new("RGB",(1800,2400),"white")
+        pen=ImageDraw.Draw(im)
+        face=str(Path(os.environ["WINDIR"])/"Fonts"/"arial.ttf") if os.name=="nt" else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+        for y,size,line in [(170,70,"Research Methods for Structural Safety"),(345,48,"Alice Brown and David Smith"),(490,44,"Published in 2022"),(600,44,"DOI: 10.1234/test.2022")]:
+            pen.text((100,y),line,font=ImageFont.truetype(face,size),fill="black")
+        scanned=d/"scan.pdf"
+        im.save(scanned,resolution=220,quality=95)
+        assert not PdfReader(str(scanned)).pages[0].extract_text().strip()
+        before=scanned.read_bytes()
+        result=scan(scanned,False)
+        if not getattr(sys,"frozen",False): print("OCR",result)
+        assert result["Title"]=="Research Methods for Structural Safety" and "Brown" in result["Authors"] and "Smith" in result["Authors"],result
+        assert result["Year"]=="2022" and result["DOI"]=="10.1234/test.2022" and not result["Use"], result
+        assert scanned.read_bytes()==before and not scan(scanned,False,False).get("OCR")
         book=load_workbook(cat/"Catalogue.xlsx")
         assert book.active["H2"].hyperlink and book.active.auto_filter.ref
         assert candidates("10.1002/eqe.\n1234")==["10.1002/eqe.1234"]
@@ -309,6 +431,7 @@ style.map("Treeview",background=[("selected","#155865")])
 rows=[]
 events=queue.Queue()
 busy=False
+ocr_enabled=tk.BooleanVar(value=True)
 online=tk.BooleanVar(value=True)
 keep=tk.BooleanVar(value=True)
 pattern=tk.StringVar(value="Author - Year - Title")
@@ -342,7 +465,7 @@ def select(*args):
     r=rows[i]
     preview.configure(state="normal")
     preview.delete("1.0","end")
-    for name,value in [("New name",r["Proposed"]),("Original",Path(r["Source"]).name),("File",r["Location"]),("Authors",r["Authors"]),("DOI",r["DOI"] or ("Unverified   "+r.get("Detected",""))),("Status",r["Status"])]:
+    for name,value in [("New name",r["Proposed"]),("Original",Path(r["Source"]).name),("File",r["Location"]),("Authors",r["Authors"]),("DOI",("Unverified   " if r.get("Unverified") else "")+r["DOI"] or ("Unverified   "+r.get("Detected",""))),("Status",r["Status"]),("OCR",r.get("OCR","Off / not needed")),("Scan text",r.get("Excerpt",""))]:
         preview.insert("end",name+"\t","key")
         preview.insert("end",value+"\n")
     preview.configure(state="disabled")
@@ -384,10 +507,11 @@ def add(folder):
     seen={Path(r[k]) for r in rows for k in ("Source","Location")}
     paths=[p for p in paths if p not in seen]
     use=online.get()
+    use_ocr=ocr_enabled.get()
     def work():
         for n,p in enumerate(paths,1):
             events.put(("progress",f"Reading {n} of {len(paths)}   /   {p.name}"))
-            events.put(("row",scan(p,use)))
+            events.put(("row",scan(p,use,use_ocr)))
             if use: time.sleep(.5)
         return f"Added {len(paths)} PDFs. Double-click to edit. Click Use to select. Amber rows indicate duplicates."
     task(work)
@@ -433,7 +557,7 @@ def edit(*args):
     ttk.Label(win,text="Detected DOI candidates   "+r.get("Detected","")[:65]).grid(row=12,column=1)
     def accept():
         if not inputs["Title"].get().strip(): return mb.showwarning("Title","Enter the title.",parent=win)
-        r.update({k:v.get().strip() for k,v in inputs.items()},Use=True,Status="Reviewed")
+        r.update({k:v.get().strip() for k,v in inputs.items()},Use=True,Status="Reviewed",Unverified=False)
         redraw()
         win.destroy()
     ttk.Button(win,text="Fetch DOI from Crossref",command=fetch).grid(row=11,column=0,padx=8,pady=10)
@@ -498,13 +622,14 @@ head=tk.Frame(root,bg="#103647")
 head.pack(fill="x")
 counts=tk.StringVar(value="0 papers")
 tk.Label(head,text="PaperShelf",bg="#103647",fg="white",font=("Segoe UI",18,"bold"),pady=9).pack(side="left",padx=18)
-tk.Label(head,text="LIBRARY    /    2.0",bg="#103647",fg="#93ded2",font=("Segoe UI",10,"bold")).pack(side="left")
+tk.Label(head,text="LIBRARY    /    2.1",bg="#103647",fg="#93ded2",font=("Segoe UI",10,"bold")).pack(side="left")
 tk.Label(head,textvariable=counts,bg="#103647",fg="white",font=("Segoe UI",10)).pack(side="right",padx=18)
 bar=frame()
 button(bar,"Add PDFs",lambda:add(False),True)
 button(bar,"Add folder",lambda:add(True))
 button(bar,"Clear list",clear)
-ttk.Checkbutton(bar,text="Match online via Crossref (sends DOI or title)",variable=online).pack(side="left",padx=12)
+ttk.Checkbutton(bar,text="Auto OCR (English)",variable=ocr_enabled).pack(side="left",padx=6)
+ttk.Checkbutton(bar,text="Crossref (sends DOI or title)",variable=online).pack(side="left",padx=12)
 bar=frame()
 ttk.Label(bar,text="Filename   ").pack(side="left")
 combo=ttk.Combobox(bar,textvariable=pattern,state="readonly",width=32,values=["Author - Year - Title","Year - Author - Title","Title - Year","Author - Year - Title - DOI","Year - DOI - Title"])
