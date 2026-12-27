@@ -35,7 +35,7 @@ from openpyxl.utils import get_column_letter
 
 @lru_cache(maxsize=256)
 def crossref(endpoint):
-    req=http.Request("https://api.crossref.org/works"+endpoint,headers={"User-Agent":"PaperShelf/3.1"})
+    req=http.Request("https://api.crossref.org/works"+endpoint,headers={"User-Agent":"PaperShelf/3.2"})
     with http.urlopen(req,timeout=12) as f:
         return json.load(f)["message"]
 
@@ -102,11 +102,11 @@ def duplicates(rows):
         if key: hashes.setdefault(key,i+1)
         if d: ids.setdefault(d,i+1)
 
-def ocr_page(path,index):
+def ocr_page(path,index,paragraphs=False):
     import pypdfium2 as pdfium
     from PIL import ImageOps
     from tesserocr import PyTessBaseAPI, PSM, RIL, iterate_level
-    with pdfium.PdfDocument(str(path)) as doc:
+    with pdf_guard, pdfium.PdfDocument(str(path)) as doc:
         page=doc[index]
         width,height=page.get_size()
         bitmap=page.render(scale=min(300/72,3500/max(width,height)),grayscale=True)
@@ -122,12 +122,13 @@ def ocr_page(path,index):
             api.SetImage(view)
             api.Recognize()
             lines=[]
+            level=RIL.PARA if paragraphs else RIL.TEXTLINE
             it=api.GetIterator()
             if it:
-                for line in iterate_level(it,RIL.TEXTLINE):
+                for line in iterate_level(it,level):
                     try:
-                        value=(line.GetUTF8Text(RIL.TEXTLINE) or "").strip()
-                        x,y,right,bottom=line.BoundingBox(RIL.TEXTLINE)
+                        value=(line.GetUTF8Text(level) or "").strip()
+                        x,y,right,bottom=line.BoundingBox(level)
                         if value: lines.append((value,y,bottom-y))
                     except (RuntimeError,TypeError): continue
             score=api.MeanTextConf() if lines else 0
@@ -271,7 +272,7 @@ def external_records(provider,title):
     else:
         url="https://api.semanticscholar.org/graph/v1/paper/search?"+urlencode(
             {"query":title[:220],"limit":5,"fields":"title,year,authors,externalIds,journal,venue"})
-    req=http.Request(url,headers={"User-Agent":"PaperShelf/3.1"})
+    req=http.Request(url,headers={"User-Agent":"PaperShelf/3.2"})
     if provider=="Semantic Scholar" and os.getenv("SEMANTIC_SCHOLAR_API_KEY"):
         req.add_header("x-api-key",os.environ["SEMANTIC_SCHOLAR_API_KEY"])
     with http.urlopen(req,timeout=9) as f: data=json.load(f)
@@ -445,7 +446,7 @@ def needs_review(r):
 
 def render_page(path,n,width):
     import pypdfium2 as pdfium
-    with pdfium.PdfDocument(str(path)) as doc:
+    with pdf_guard, pdfium.PdfDocument(str(path)) as doc:
         page=doc[n]
         w,h=page.get_size()
         bitmap=page.render(scale=min(width/max(w,1),3000/max(w,h,1)))
@@ -835,6 +836,159 @@ def catalogue(rows,folder):
     (dest/"Zotero.json").write_text(json.dumps(records,ensure_ascii=False,indent=2),encoding="utf-8")
     return dest
 
+
+import sqlite3
+from contextlib import closing
+pdf_guard=threading.Lock()
+
+def search_db(path):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    con=sqlite3.connect(path,timeout=20)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.executescript("""
+        CREATE TABLE IF NOT EXISTS pages (
+          digest TEXT, page INTEGER, status TEXT, PRIMARY KEY(digest,page));
+        CREATE TABLE IF NOT EXISTS docs (digest TEXT PRIMARY KEY, total INTEGER);
+        CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(
+          digest UNINDEXED, page UNINDEXED, pos UNINDEXED, source UNINDEXED,
+          body, tokenize='unicode61 remove_diacritics 2');
+    """)
+    return con
+
+def tidy_para(raw):
+    raw=unicodedata.normalize("NFKC",raw.replace("\u00ad",""))
+    raw=re.sub(r"(?<=[a-z])-\s*\n\s*(?=[a-z])",lambda m:"- " if raw[max(0,m.start()-5):m.start()].lower()=="shear" else "",raw)
+    return " ".join(raw.replace("\x00"," ").split())
+
+def page_content(page,path,n,force=False):
+    from pdfminer.layout import LTTextBox, LTFigure
+    def boxes(node):
+        for obj in node:
+            if isinstance(obj,LTTextBox): yield obj.get_text()
+            elif isinstance(obj,LTFigure): yield from boxes(obj)
+    records=[]
+    native=""
+    error=""
+    try:
+        for raw in boxes(page.layout):
+            para=tidy_para(raw)
+            if para: records.append(("Text",para))
+        if not records:
+            raw=page.extract_text() or ""
+            for part in re.split(r"\n\s*\n",raw):
+                if part.strip(): records.append(("Text",tidy_para(part)))
+        native=" ".join(t for _,t in records)
+        area=sum(i["width"]*i["height"] for i in page.images)
+        image_page=area>.45*page.width*page.height
+    except Exception as exc:
+        error=str(exc)[:160]
+        image_page=True
+    if force or image_page or len(norm(native))<65 or native.count("(cid:")>3:
+        try:
+            lines,conf=ocr_page(path,n,paragraphs=True)
+            seen=norm(native)
+            for raw,_,_ in lines:
+                para=tidy_para(raw)
+                if norm(para) and norm(para) not in seen:
+                    records.append(("OCR "+str(conf)+"%",para))
+            if lines: error=""
+        except Exception as exc: error="OCR: "+str(exc)[:160]
+    return records,error or ("OK" if records else "No readable text")
+
+def index_papers(dbpath,library,stop,notify,force=False):
+    import pdfplumber
+    mapped={}
+    warnings=[]
+    done=0
+    with closing(search_db(dbpath)) as con:
+        for i,r in enumerate(library):
+            if stop.is_set(): break
+            path=Path(r["Location"])
+            try:
+                stat=path.stat()
+                stamp=(stat.st_size,stat.st_mtime_ns)
+                key=f"{i+1}/{len(library)}   {path.name[:62]}"
+                notify("Checking "+key)
+                with path.open("rb") as stream:
+                    digest=hashlib.file_digest(stream,"sha256").hexdigest()
+                if digest in mapped:
+                    mapped[digest].append(i)
+                    notify((digest,i))
+                    continue
+                ready=dict(con.execute("SELECT page,status FROM pages WHERE digest=?",(digest,)))
+                doc=con.execute("SELECT total FROM docs WHERE digest=?",(digest,)).fetchone()
+                if force:
+                    with con:
+                        con.execute("DELETE FROM passages WHERE digest=?",(digest,))
+                        con.execute("DELETE FROM pages WHERE digest=?",(digest,))
+                    ready={}
+                if not doc or len(ready)!=doc[0] or any(s not in ("OK","No readable text") for s in ready.values()):
+                    with pdfplumber.open(path,laparams={"line_margin":.45,"boxes_flow":None}) as book:
+                        total=len(book.pages)
+                        with pdf_guard:
+                            import pypdfium2 as pdfium
+                            with pdfium.PdfDocument(str(path)) as check:
+                                if len(check)!=total:
+                                    raise ValueError("PDF readers disagree on page count. Check the original PDF.")
+                        with con: con.execute("INSERT OR REPLACE INTO docs VALUES(?,?)",(digest,total))
+                        for j,page in enumerate(book.pages,1):
+                            if stop.is_set(): break
+                            if ready.get(j) in ("OK","No readable text"): continue
+                            notify(f"{key}   ·   PDF page {j}/{total}")
+                            try:
+                                passages,status=page_content(page,path,j-1,force)
+                            except Exception as exc:
+                                passages,status=[],str(exc)[:160]
+                            finally: page.close()
+                            with con:
+                                if j in ready:
+                                    con.execute("DELETE FROM passages WHERE digest=? AND page=?",(digest,j))
+                                con.executemany("INSERT INTO passages VALUES(?,?,?,?,?)",
+                                    [(digest,j,k,kind,body) for k,(kind,body) in enumerate(passages,1)])
+                                con.execute("INSERT OR REPLACE INTO pages VALUES(?,?,?)",(digest,j,status))
+                            ready[j]=status
+                stat=path.stat()
+                if stamp!=(stat.st_size,stat.st_mtime_ns): raise IOError("Changed during indexing. Refresh to try again.")
+                mapped[digest]=[i]
+                notify((digest,i))
+                done+=len(ready)
+                warnings.extend(f"{path.name} · p. {j} · {s}" for j,s in ready.items() if s!="OK")
+                if digest!=r.get("Digest"): warnings.append(path.name+" · PDF changed since library import. Check metadata.")
+            except Exception as exc: warnings.append(f"{path.name} · {exc}")
+        if not stop.is_set():
+            for (old,) in con.execute("SELECT digest FROM docs").fetchall():
+                if old not in mapped and not warnings:
+                    with con:
+                        for table in ("passages","pages","docs"):
+                            con.execute("DELETE FROM "+table+" WHERE digest=?",(old,))
+    return mapped,done,warnings
+
+def query_phrases(query):
+    terms=[]
+    for part in re.split(r"(?i)\s+OR\s+|,",query[:400]):
+        words=re.findall(r"[^\W_]+",part.lower())
+        if not words: continue
+        phrase=" ".join(words)
+        aliases={"shear wall":["shear wall","shear walls","shearwall","shearwalls"],
+                 "fvd":["fvd","fvds","f v d","fluid viscous damper","fluid viscous dampers"]}
+        terms.extend(next((items for items in aliases.values() if phrase in items),[phrase]))
+    return " OR ".join('"'+s+'"' for s in dict.fromkeys(terms))
+
+def search_passages(path,mapping,query):
+    expr=query_phrases(query)
+    if not expr: return []
+    results=[]
+    with closing(search_db(path)) as con:
+        for digest,pg,pos,kind,marked in con.execute(
+            "SELECT digest,page,pos,source,highlight(passages,4,char(1),char(2)) FROM passages WHERE passages MATCH ?",(expr,)):
+            for i in mapping.get(digest,[]):
+                results.append((i,int(pg),int(pos),kind,marked))
+    return sorted(results)
+
+def raw_para(marked):
+    return marked.replace("\x01","").replace("\x02","")
+
+
 if "--check" in sys.argv:
     demo=dict.fromkeys(fields,"")
     demo.update(Title="Sample paper",Authors="Example, Robin",Year="2023",Journal="Sample Journal",Source="abc - L001.pdf")
@@ -940,6 +1094,46 @@ if "--check" in sys.argv:
         assert not errors and "Structural Safety" in file.read_text(encoding="utf8"),errors
         assert "| --- | --- |" in md_grid([["A","B"],["1","2"]])
 
+        import sqlite3
+        from pypdf.generic import DictionaryObject,NameObject,DecodedStreamObject
+        trial=d/"searchable.pdf"
+        testdoc=PdfWriter()
+        testdoc.add_blank_page(600,800)
+        tp=testdoc.add_blank_page(600,800)
+        def obj(**kw):
+            return DictionaryObject({NameObject("/"+k):v for k,v in kw.items()})
+        font=obj(Type=NameObject("/Font"),Subtype=NameObject("/Type1"),BaseFont=NameObject("/Helvetica"))
+        tp[NameObject("/Resources")]=obj(Font=obj(F1=font))
+        stream=DecodedStreamObject()
+        stream.set_data(b"BT /F1 14 Tf 50 700 Td (The shear-wall system reduced drift during shaking.) Tj 0 -18 Td (Fluid viscous dampers limited the displacement.) Tj ET")
+        tp[NameObject("/Contents")]=testdoc._add_object(stream)
+        testdoc.write(str(trial))
+        raster=d/"images.pdf"
+        pic=Image.new("RGB",(1600,1600),"white")
+        paint=ImageDraw.Draw(pic)
+        for y,content in [(130,"The shear wall limited lateral drift."),(220,"The FVD reduced seismic forces.")]:
+            paint.text((80,y),content,font=ImageFont.truetype(face,66),fill="black")
+        im.save(raster,save_all=True,append_images=[im,pic],resolution=220,quality=96)
+        records=[{"Location":str(p),"Digest":hashlib.sha256(p.read_bytes()).hexdigest()} for p in [trial,raster]]
+        dbfile=d/"test.sqlite"
+        interrupted=threading.Event()
+        def interrupt_at_first_page(value):
+            if "PDF page 1/" in str(value): interrupted.set()
+        partial,num,_=index_papers(dbfile,records,interrupted,interrupt_at_first_page)
+        assert num==1 and interrupted.is_set()
+        mapping,num,warnings=index_papers(dbfile,records,threading.Event(),lambda _:None)
+        assert num==5,(num,warnings)
+        for phrase in ("shear wall","FVD","shear wall OR FVD"):
+            matches=search_passages(dbfile,mapping,phrase)
+            assert {(i,number) for i,number,*_ in matches}=={(0,2),(1,3)},(phrase,matches,warnings)
+            assert all("\x01" in t[-1] for t in matches)
+            assert any(t[3].startswith("OCR") for t in matches)
+        assert not search_passages(dbfile,mapping,"not mentioned anywhere")
+        progress_log=[]
+        index_papers(dbfile,records,threading.Event(),progress_log.append)
+        assert not any("PDF page" in str(x) for x in progress_log)
+
+
     checks=[s+": "+cite(demo,s) for s in styles]
     assert all("sample paper" in x.lower() for x in checks),checks
 
@@ -1031,7 +1225,7 @@ def undo():
         if errors: raise RuntimeError("Skipped files remain available for retry.\n"+"\n".join(errors[:8]))
         return "Original filenames restored. Export a fresh catalogue for updated paths."
     task(work)
-def show_pdf(index=None):
+def show_pdf(index=None,start_page=0):
     from PIL import ImageTk
     i=current() if index is None else index
     if i is None or busy: return
@@ -1055,7 +1249,7 @@ def show_pdf(index=None):
         scroll.pack(side=side,fill=axis)
         canvas.configure(**{axis+"scrollcommand":scroll.set})
     canvas.pack(fill="both",expand=True)
-    n,total,zoom=0,1,1
+    n,total,zoom=start_page,start_page+1,1
     def draw(delta=0,factor=1):
         nonlocal n,total,zoom
         n=max(0,min(n+delta,total-1))
@@ -1194,6 +1388,183 @@ def export_dialog():
     controls.pack(pady=14)
     button(controls,"Export citations",lambda:run("Citations"),True)
     button(controls,"Export Markdown",lambda:run("Markdown"),True)
+
+
+
+def full_search(*_):
+    if busy or root.grab_current(): return
+    if not rows: return mb.showinfo("Full text","Add PDFs or import a catalogue first.")
+    win=tk.Toplevel(root)
+    win.title("PaperShelf   /   Search inside PDFs")
+    win.geometry(f"{min(px(1140),root.winfo_screenwidth()-50)}x{min(px(760),root.winfo_screenheight()-85)}")
+    win.minsize(730,500)
+    win.transient(root)
+    win.grab_set()
+    dbpath=state_path.with_name("fulltext-v1.sqlite")
+    messages=queue.Queue()
+    stop=threading.Event()
+    active=False
+    closing_window=False
+    mapping={}
+    hits=[]
+    notes=[]
+    query=tk.StringVar(value=search.get())
+    summary=tk.StringVar(value="Search every paper in the library, including unchecked rows.")
+    progress=tk.StringVar()
+    header=tk.Frame(win,bg="#103647")
+    header.pack(fill="x")
+    tk.Label(header,text="Search inside PDFs",font=("Segoe UI",16,"bold"),fg="white",bg="#103647").pack(side="left",padx=15,pady=10)
+    tk.Label(header,text="LOCAL INDEX   /   ENGLISH OCR",fg="#9fded7",bg="#103647").pack(side="right",padx=15)
+    def strip():
+        line=ttk.Frame(win)
+        line.pack(fill="x",padx=14,pady=5)
+        return line
+    toolbar=strip()
+    entry=ttk.Entry(toolbar,textvariable=query,font=("Segoe UI",12))
+    entry.pack(side="left",fill="x",expand=True,padx=4)
+    entry.focus_set()
+    entry.selection_range(0,"end")
+    ttk.Label(strip(),text="Enter a phrase or separate alternatives with OR.   Example   shear wall OR FVD    •    FVD also finds fluid viscous damper.").pack(side="left")
+    ttk.Label(strip(),textvariable=summary,font=("Segoe UI",10,"bold")).pack(side="left")
+    foot=ttk.Frame(win)
+    foot.pack(fill="x",side="bottom",padx=14,pady=8)
+    ttk.Label(foot,textvariable=progress,anchor="w").pack(fill="x")
+    actions=ttk.Frame(foot)
+    actions.pack(fill="x",pady=4)
+    pane=ttk.Panedwindow(win,orient="vertical")
+    pane.pack(fill="both",expand=True,padx=14,pady=4)
+    table=ttk.Frame(pane)
+    below=ttk.Frame(pane)
+    pane.add(table,weight=3)
+    pane.add(below,weight=2)
+    result=ttk.Treeview(table,columns=("Paper","PDF page","Source","Matching text"),show="headings",selectmode="browse",height=8)
+    for c,w in zip(result["columns"],(350,86,92,490)):
+        result.heading(c,text=c)
+        result.column(c,width=px(w),minwidth=60,stretch=w>100)
+    y=ttk.Scrollbar(table,command=result.yview)
+    y.pack(side="right",fill="y")
+    result.configure(yscrollcommand=y.set)
+    result.pack(fill="both",expand=True)
+    detail_header=tk.StringVar()
+    ttk.Label(below,textvariable=detail_header,font=("Segoe UI",10,"bold"),anchor="w").pack(fill="x",pady=5)
+    buttons=ttk.Frame(below)
+    buttons.pack(side="bottom",fill="x",pady=5)
+    paragraph=tk.Text(below,height=6,font=("Segoe UI",11),wrap="word",relief="flat",padx=12,pady=8,state="disabled")
+    paragraph.tag_configure("match",background="#ffe190",foreground="#152e40")
+    scroll=ttk.Scrollbar(below,command=paragraph.yview)
+    scroll.pack(side="right",fill="y")
+    paragraph.configure(yscrollcommand=scroll.set)
+    paragraph.pack(fill="both",expand=True)
+    def selected():
+        ids=result.selection()
+        if ids and int(ids[0])<len(hits): return hits[int(ids[0])]
+    def display(*_):
+        item=selected()
+        paragraph.configure(state="normal")
+        paragraph.delete("1.0","end")
+        detail_header.set("")
+        if item:
+            i,pg,pos,kind,marked=item
+            detail_header.set(f"PDF page {pg}   ·   {kind}   ·   {Path(rows[i]['Location']).name}")
+            for section in marked.split("\x01"):
+                if "\x02" in section:
+                    match,rest=section.split("\x02",1)
+                    paragraph.insert("end",match,"match")
+                    paragraph.insert("end",rest,())
+                else: paragraph.insert("end",section,())
+            ranges=paragraph.tag_ranges("match")
+            if ranges: paragraph.see(ranges[0])
+        paragraph.configure(state="disabled")
+    def open_page(*_):
+        item=selected()
+        if item: show_pdf(item[0],item[1]-1)
+    def copy_hit():
+        item=selected()
+        if item:
+            i,pg,pos,kind,marked=item
+            win.clipboard_clear()
+            win.clipboard_append(f"{rows[i]['Title']}\n{Path(rows[i]['Location']).name} · PDF page {pg} · {kind}\n\n"+raw_para(marked))
+    def search_now(*_):
+        nonlocal hits
+        if not win.winfo_exists(): return
+        result.delete(*result.get_children())
+        hits=[]
+        if mapping and query.get().strip():
+            try: hits=search_passages(dbpath,mapping,query.get())
+            except Exception as exc: summary.set(str(exc)); display(); return
+        for k,(i,pg,pos,kind,marked) in enumerate(hits):
+            start=max(0,marked.find("\x01")-40)
+            fragment=("…" if start else "")+raw_para(marked[start:])[:170]
+            result.insert("","end",iid=str(k),values=(rows[i]["Title"] or Path(rows[i]["Location"]).name,pg,kind,fragment))
+        count=len({h[0] for h in hits})
+        summary.set((f"{len(hits)} passage{'s' if len(hits)!=1 else ''} in {count} paper{'s' if count!=1 else ''}" if query.get().strip() else "Type a phrase and press Enter")+
+                    ("    •    Partial results while indexing" if active else ""))
+        if hits:
+            result.selection_set("0")
+            result.focus("0")
+        display()
+    def details():
+        if not notes: return mb.showinfo("Index report","No unreadable pages or file errors recorded.",parent=win)
+        mb.showinfo("Index report","\n".join(notes[:15])+(f"\n… and {len(notes)-15} more." if len(notes)>15 else ""),parent=win)
+    def cancel():
+        if active:
+            stop.set()
+            progress.set("Stopping after this page…")
+    def close():
+        nonlocal closing_window
+        if active:
+            closing_window=True
+            cancel()
+        else: win.destroy()
+    def launch(force=False):
+        nonlocal active,mapping
+        if active: return
+        if force and not mb.askyesno("Rebuild index","Run OCR on every page, including pages with selectable text? This may take a long time.",parent=win): return
+        mapping={}
+        active=True
+        stop.clear()
+        notes.clear()
+        search_now()
+        def work():
+            try:
+                data=index_papers(dbpath,rows,stop,lambda v:messages.put(("info",v)),force)
+                messages.put(("done",data))
+            except Exception as exc: messages.put(("error",str(exc)))
+        threading.Thread(target=work,daemon=True).start()
+        win.after(100,poll_index)
+    def poll_index():
+        nonlocal active,mapping,notes
+        while True:
+            try: kind,value=messages.get_nowait()
+            except queue.Empty: break
+            if kind=="info":
+                if isinstance(value,tuple): mapping.setdefault(value[0],[]).append(value[1])
+                elif not stop.is_set(): progress.set(value)
+                continue
+            active=False
+            if closing_window: win.destroy(); return
+            if kind=="error": progress.set("Index error — "+value)
+            else:
+                mapping,pages,notes=value
+                prefix="Paused · partial results" if stop.is_set() else "Finished"
+                progress.set(f"{prefix}   ·   {sum(map(len,mapping.values()))}/{len(rows)} PDFs   ·   {pages} unique pages checked   ·   {len(notes)} warnings")
+            search_now()
+        if active: win.after(150,poll_index)
+    button(toolbar,"Search",search_now,True)
+    button(buttons,"Open at page",open_page,True)
+    button(buttons,"Copy passage",copy_hit)
+    button(actions,"Update / resume",launch)
+    button(actions,"Stop",cancel)
+    button(actions,"Force OCR rebuild",lambda:launch(True))
+    button(actions,"Index report",details)
+    button(actions,"Close",close)
+    entry.bind("<Return>",search_now)
+    result.bind("<<TreeviewSelect>>",display)
+    result.bind("<Double-1>",open_page)
+    result.bind("<Return>",open_page)
+    win.protocol("WM_DELETE_WINDOW",close)
+    win.bind("<Escape>",lambda e:close() if win.grab_current()==win else None)
+    launch()
 
 
 def frame():
@@ -1378,6 +1749,10 @@ def clear():
     tree.delete(*(str(i) for i in range(len(rows))))
     rows.clear()
     persist()
+    db=state_path.with_name("fulltext-v1.sqlite")
+    try:
+        for ext in ("","-wal","-shm"): Path(str(db)+ext).unlink(missing_ok=True)
+    except OSError as e: mb.showerror("Could not clear index",str(e))
     citation.delete("1.0","end")
     preview.configure(state="normal")
     preview.delete("1.0","end")
@@ -1406,7 +1781,7 @@ head=tk.Frame(root,bg="#103647")
 head.pack(fill="x")
 counts=tk.StringVar(value="0 papers")
 tk.Label(head,text="PaperShelf",bg="#103647",fg="white",font=("Segoe UI",18,"bold"),pady=9).pack(side="left",padx=18)
-tk.Label(head,text="LIBRARY    /    3.1",bg="#103647",fg="#93ded2",font=("Segoe UI",10,"bold")).pack(side="left")
+tk.Label(head,text="LIBRARY    /    3.2",bg="#103647",fg="#93ded2",font=("Segoe UI",10,"bold")).pack(side="left")
 tk.Label(head,textvariable=counts,bg="#103647",fg="white",font=("Segoe UI",10)).pack(side="right",padx=18)
 bar=frame()
 button(bar,"Add PDFs",lambda:add(False),True)
@@ -1432,6 +1807,8 @@ entry.pack(side="left")
 entry.bind("<Return>",find_next)
 button(bar,"Next",find_next)
 button(bar,"Reset",lambda:search.set(""))
+button(bar,"Full text",full_search,True)
+root.bind("<Control-Shift-F>",full_search)
 root.bind("<Control-f>",lambda e:entry.focus_set())
 bar=frame()
 ttk.Label(bar,text="Show  ").pack(side="left")
