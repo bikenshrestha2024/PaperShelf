@@ -35,7 +35,7 @@ from openpyxl.utils import get_column_letter
 
 @lru_cache(maxsize=256)
 def crossref(endpoint):
-    req=http.Request("https://api.crossref.org/works"+endpoint,headers={"User-Agent":"PaperShelf/2.1"})
+    req=http.Request("https://api.crossref.org/works"+endpoint,headers={"User-Agent":"PaperShelf/3.0"})
     with http.urlopen(req,timeout=12) as f:
         return json.load(f)["message"]
 
@@ -187,7 +187,7 @@ def read_scan(path,count):
         if title and (authors or candidates(text[:2500])): break
     return best[1:]
 
-def scan(path,online,ocr=True):
+def quick_scan(path,online,ocr=True):
     r=dict.fromkeys(fields,"")
     r.update(Source=str(path),Location=str(path),Status="Review",Type="article-journal",Use=False)
     try:
@@ -197,6 +197,7 @@ def scan(path,online,ocr=True):
             pdf=PdfReader(f,strict=False)
             info=pdf.metadata or {}
             title=clean(info.get("/Title"))
+            if not plausible(title): title=""
             authors=clean(info.get("/Author"))
             try: text=pdf.pages[0].extract_text() or ""
             except Exception: text=""
@@ -211,7 +212,7 @@ def scan(path,online,ocr=True):
                     r["Excerpt"]=recovered[:2500]
             lines=[s.strip() for s in text.splitlines() if len(s.strip())>12]
             if not title or title.lower().startswith(("untitled","microsoft word")):
-                title=next((s for s in lines[:18] if len(s)>28 and not re.search(r"doi|https?://|copyright|abstract|issn",s,re.I)),"")
+                title=next((s for s in lines[:18] if len(s)>28 and plausible(s) and not re.search(r"doi|https?://|copyright|abstract|issn",s,re.I)),"")
             years=re.findall(r"\b(?:19|20)\d{2}\b",text[:1600])
             if r.get("OCR"):
                 date_text=doi_re.sub("",text)
@@ -235,6 +236,224 @@ def scan(path,online,ocr=True):
             else: r["Status"]="OCR "+r["Status"]
     except Exception as e: r["Status"]=("OCR error: " if r.get("OCR") else "Review: ")+str(e)[:95]
     return r
+
+
+from urllib.parse import urlencode
+from difflib import SequenceMatcher
+
+def plausible(s):
+    return (len(norm(s))>=10 and not re.search(
+        r"(?i)^(?:user$|untitled|abstract\b|metadata of the article|microsoft |https?://|proceedings of|(?:\d+(?:th|st|nd|rd)?\s+)?(?:world |international )?conference on|journal of|section [a-z]\b)|\.(?:fm|docx?|pdf|tex|pptx?)$|\.{3}|…|@|issn|copyright|^doi\b",s))
+
+def author_ok(s):
+    return bool(s and s.casefold() not in ("user","unknown","tester","admin","administrator","crb","owner","author","default","system") and
+                not re.fullmatch(r"[A-Z]{1,5}|\d+|.*@.*",s))
+
+def file_hints(path):
+    s=re.sub(r"(?i)(?:[\s_-]+L\d{2,})(?:\s*\(\d+\))?$","",path.stem)
+    year=re.search(r"(?<!\d)(19\d\d|20\d\d)(?!\d)",s)
+    parts=re.split(r"\s+-\s+",s)
+    if len(parts)>2 and year and year[0] in parts[:2]: s=" ".join(parts[2:])
+    s=re.sub(r"(?i)(?:[_ -](?:compress(?:ed)?|main|final|copy))+$","",s)
+    s=re.sub(r"^(?:19|20)\d\d[\s_-]*","",s)
+    s=re.sub(r"[_-]+"," ",s).strip()
+    s=re.sub(r"(?<=[a-z])(?=[A-Z])"," ",s)
+    return (s if plausible(s) and len(s.split())>=4 and not re.match(r"1 s2\.0",s) else "",year[0] if year else "")
+
+cooldown={}
+def external_records(provider,title):
+    if cooldown.get(provider,0)>time.monotonic():
+        raise http.HTTPError("","429","Rate limited",{},None)
+    if provider=="OpenAlex":
+        params={"filter":"title.search:"+title[:220],"per_page":5}
+        if os.getenv("OPENALEX_API_KEY"): params["api_key"]=os.environ["OPENALEX_API_KEY"]
+        url="https://api.openalex.org/works?"+urlencode(params)
+    else:
+        url="https://api.semanticscholar.org/graph/v1/paper/search?"+urlencode(
+            {"query":title[:220],"limit":5,"fields":"title,year,authors,externalIds,journal,venue"})
+    req=http.Request(url,headers={"User-Agent":"PaperShelf/3.0"})
+    if provider=="Semantic Scholar" and os.getenv("SEMANTIC_SCHOLAR_API_KEY"):
+        req.add_header("x-api-key",os.environ["SEMANTIC_SCHOLAR_API_KEY"])
+    with http.urlopen(req,timeout=9) as f: data=json.load(f)
+    for a in data.get("results",data.get("data",[])):
+        b=a.get("biblio") or a.get("journal") or {}
+        src=(a.get("primary_location") or {}).get("source") or {}
+        names=[(x.get("author") or {}).get("display_name") for x in a.get("authorships",[])] or [x.get("name") for x in a.get("authors",[])]
+        people=[]
+        for name in filter(None,names):
+            given,_,last=clean(name).rpartition(" ")
+            people.append(last+", "+given if given else last)
+        pages=b.get("pages") or "-".join(str(b[k]) for k in ("first_page","last_page") if b.get(k))
+        values=[a.get("title"),"; ".join(people),a.get("publication_year") or a.get("year"),
+                doi(a.get("doi") or (a.get("externalIds") or {}).get("DOI") or ""),
+                src.get("display_name") or b.get("name") or a.get("venue"),b.get("volume"),b.get("issue"),pages,
+                src.get("host_organization_name"),"article-journal"]
+        yield dict(zip(fields,map(clean,values)))
+
+def fallback(r,titles,ds,body):
+    if r["Status"]=="Multiple matches": return
+    for provider in ("OpenAlex","Semantic Scholar"):
+        if not titles: break
+        try:
+            hits=[]
+            for m in external_records(provider,titles[0]):
+                t=norm(m["Title"])
+                if len(t)<14: continue
+                similarity=max(SequenceMatcher(None,t,norm(v)).ratio() for v in titles)
+                if similarity<.91 and t not in body: continue
+                hits.append(m)
+            if len(hits)>1:
+                r.update(Status="Multiple matches",Use=False)
+                return
+            if hits:
+                m=hits[0]
+                exact=norm(m["Title"]) in body or norm(m["Title"])==norm(r["Title"])
+                certain=bool(exact and m["DOI"].lower() in ds and m["Authors"] and m["Year"])
+                if not certain and r.get("Provider"): continue
+                r.update(m,Provider=provider,Status=provider if certain else "Review match",Use=certain,Unverified=False)
+                return
+        except Exception as e:
+            if str(getattr(e,"code",""))=="429": cooldown[provider]=time.monotonic()+60
+            r["Notes"]=r.get("Notes","")+" "+provider+" unavailable ("+str(getattr(e,"code","network"))+")."
+
+def scan(path,online,ocr=True):
+    r=quick_scan(path,online,ocr)
+    if r.get("Use"):
+        r["Provider"]="Crossref"
+        return r
+    if not r.get("Digest"): return r
+    hint,year=file_hints(path)
+    if not author_ok(r["Authors"]): r["Authors"]=""
+    if not plausible(r["Title"]): r["Title"]=""
+    if not r["Year"]: r["Year"]=year
+    if r["Status"]=="Review match": r["Provider"]="Crossref"
+    titles=[]
+    text=[]
+    ds=r.get("Detected","").split("; ") if r.get("Detected") else []
+    def add_title(s):
+        if plausible(s) and s not in titles: titles.append(s)
+    try:
+        with path.open("rb") as stream:
+            pdf=PdfReader(stream,strict=False)
+            count=min(5,len(pdf.pages))
+            for n in range(count):
+                try: fragment=pdf.pages[n].extract_text() or ""
+                except Exception: fragment=""
+                front=re.split(r"(?im)^\s*(references|bibliography)\s*$",fragment)[0][:5000]
+                text.append(front)
+                ds.extend(candidates(front))
+                if n<2 or not titles:
+                    lines=[clean(s) for s in front[:1600].splitlines() if clean(s)]
+                    for j,s in enumerate(lines[:15]):
+                        if re.match("(?i)abstract|introduction|keywords",s): break
+                        if plausible(s) and 3<len(s.split())<28 and not s.endswith("."):
+                            add_title(s)
+                            if j+1<len(lines) and byline(lines[j+1]):
+                                if not r["Authors"]: r["Authors"]=byline(lines[j+1])
+                                if not r["Title"]: r["Title"]=s
+                                break
+        r["PagesRead"]=count
+        if not r["Title"]: r["Title"]=hint or next(iter(titles),"")
+        if not r["Year"]:
+            match=re.search(r"\b(?:19|20)\d{2}\b",doi_re.sub("","\n".join(text)[:4500]))
+            if match: r["Year"]=match[0]
+        if ocr and not r.get("Provider") and count:
+            for n in range(count):
+                if r.get("OCR","").startswith(f"Page {n+1} "): continue
+                if n>=2 and (len(norm(text[n]))>100 or (ds and r.get("Excerpt") and r["Title"] and r["Authors"])): continue
+                lines,score=ocr_page(path,n)
+                s="\n".join(t[0] for t in lines)
+                if not s: continue
+                if not r["Year"]:
+                    printed=re.search(r"\b(?:19|20)\d{2}\b",doi_re.sub("",s[:1800]))
+                    if printed: r["Year"]=printed[0]
+                heading,names=scan_fields(lines)
+                ds.extend(candidates(s[:3000]))
+                text.append(s[:4000])
+                r.update(OCR=f"Page {n+1} ({score}%)",Excerpt=s[:2500])
+                if plausible(heading) and score>=55:
+                    add_title(heading)
+                    if names and author_ok(names) and (n<2 or not r["Title"]):
+                        r.update(Title=heading,Authors=names)
+                        if ds: break
+                    if not r["Title"]: r["Title"]=heading
+        ds=list(dict.fromkeys(ds))
+        r["Detected"]="; ".join(ds)
+        titles=list(dict.fromkeys(s for s in [r["Title"],hint,*titles] if plausible(s)))[:4]
+        body="\n".join(text)
+        if online:
+            previous=r.copy()
+            for title in (titles[:2] or [""]):
+                trial=dict(r,Title=title,Use=False)
+                identify(trial,body,ds)
+                if trial["Use"] or trial["Status"]=="Review match":
+                    r.update(trial,Provider="Crossref",Unverified=False)
+                    break
+                if trial["Status"]=="Multiple matches": r["Status"]="Multiple matches"
+            if not r["Use"]: fallback(r,titles,ds,norm(body[:5000]))
+            if not r["Use"] and previous.get("Status")=="Multiple matches":
+                r["Status"]="Multiple matches"
+        if not r["DOI"] and len(ds)==1: r.update(DOI=ds[0],Unverified=True)
+        if r["Use"] and r.get("OCR") and r.get("Status","").startswith("Title") and not r["DOI"].lower() in ds:
+            r.update(Use=False,Status="Review match")
+        if r["Use"] and r.get("OCR") and re.search(r"\((?:[0-9]|[1-5][0-9])%\)",r["OCR"]):
+            r.update(Use=False,Status="Review OCR")
+    except Exception as e: r.update(Use=False,Notes="Deep scan: "+str(e)[:160])
+    return r
+
+
+def write_state(path,items,batches):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    tmp=path.with_suffix(".tmp")
+    with tmp.open("w",encoding="utf8") as f:
+        json.dump({"papers":items,"undo":batches},f,ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+def read_state(path):
+    data=json.loads(path.read_text(encoding="utf8"))
+    return data["papers"],data["undo"]
+
+def unchanged(src,digest):
+    if src.is_symlink() or not digest: return False
+    with src.open("rb") as f: return hashlib.file_digest(f,"sha256").hexdigest()==digest
+
+def restore_batch(items,batch):
+    failures=[]
+    for entry in batch[::-1]:
+        before,after,digest=entry
+        src,dest=Path(after),Path(before)
+        try:
+            if src.parent!=dest.parent or src.suffix.lower()!=".pdf" or dest.suffix.lower()!=".pdf":
+                raise ValueError("Invalid rename record")
+            if dest.exists(): raise FileExistsError("Original name occupied")
+            if not unchanged(src,digest): raise ValueError("File changed")
+            if os.name=="nt": src.rename(dest)
+            elif "--check" in sys.argv:
+                os.link(src,dest)
+                src.unlink()
+            else: raise RuntimeError("Windows required")
+            for r in items:
+                if r["Location"]==after: r.update(Location=before,Status="Restored",Use=False)
+            batch.remove(entry)
+        except Exception as e: failures.append(src.name+" — "+str(e))
+    return failures
+
+def needs_review(r):
+    return not r.get("Duplicate") and r["Status"] not in ("Reviewed","Copied","Restored","Renamed") and (not r.get("Provider") or r["Status"].startswith(("Review","Multiple","Failed")))
+
+def render_page(path,n,width):
+    import pypdfium2 as pdfium
+    with pdfium.PdfDocument(str(path)) as doc:
+        page=doc[n]
+        w,h=page.get_size()
+        bitmap=page.render(scale=min(width/max(w,1),3000/max(w,h,1)))
+        image=bitmap.to_pil().copy()
+        bitmap.close()
+        page.close()
+        return image,len(doc)
+
 
 def csl(r,key):
     x={"id":str(key),"type":r["Type"] or "article-journal","title":r["Title"],"author":[]}
@@ -282,10 +501,13 @@ def filename(r,pattern,keep):
     s=re.sub(r'[<>:"/\\|?*\x00-\x1f]'," ",s)
     s=" ".join(s.split()).strip(". ") or "Paper"
     m=re.search(r"(?i)(?:^|[\s_-])(L\d{2,})$",Path(r["Source"]).stem)
-    return s[:155].rstrip(". ")+(" - "+m[1] if keep and m else "")+".pdf"
+    if len(s)>155:
+        s=s[:156].rsplit(" ",1)[0].rstrip(" .-") if " " in s[:156] else "Paper"
+    return s.rstrip(". ")+(" - "+m[1] if keep and m else "")+".pdf"
 def save_pdf(r,folder,move):
     src=Path(r["Location"])
     if move and os.name!="nt": raise RuntimeError("Rename requires Windows")
+    if not unchanged(src,r["Digest"]): raise ValueError("PDF changed. Rescan before processing.")
     directory=src.parent if move else folder
     stem=Path(r["Proposed"]).stem
     for n in range(1,10001):
@@ -323,7 +545,7 @@ def catalogue(rows,folder):
         return "'"+x if isinstance(x,str) and x.lstrip().startswith(("=","+","-","@")) else x
     with (dest/"Catalogue.csv").open("w",newline="",encoding="utf-8-sig") as f:
         w=csv.writer(f)
-        cols=["Title","Authors","Year","Journal","DOI","Status","Duplicate","Location","Source","Proposed","Volume","Issue","Pages","Publisher","Type","Detected","OCR"]
+        cols=["Title","Authors","Year","Journal","DOI","Status","Duplicate","Location","Source","Proposed","Volume","Issue","Pages","Publisher","Type","Detected","OCR","Provider","Notes"]
         w.writerow(cols+list(styles))
         sheet.append(cols+list(styles))
         for n,r in enumerate(rows,2):
@@ -341,7 +563,7 @@ def catalogue(rows,folder):
     for i,c in enumerate(sheet[1],1):
         c.fill=PatternFill("solid",fgColor="143949")
         c.font=Font(color="FFFFFF",bold=True)
-        sheet.column_dimensions[get_column_letter(i)].width=[52,38,11,34,30,22,24,55,50,50,12,12,16,25,22,32,20,68,68,68,68][i-1]
+        sheet.column_dimensions[get_column_letter(i)].width=[52,38,11,34,30,22,24,55,50,50,12,12,16,25,22,32,20,25,42,68,68,68,68][i-1]
     sheet.row_dimensions[1].height=24
     sheet.freeze_panes="B2"
     sheet.auto_filter.ref=sheet.dimensions
@@ -405,6 +627,32 @@ if "--check" in sys.argv:
         identify(matched,matched["Title"],["10.1002/eqe"])
         assert matched["Use"] and matched["DOI"].endswith(".1234") and matched["Authors"]=="Doe; Roy"
         crossref=real_api
+        assert not plausible("f93m49.fm") and not plausible("World Conference on Earthquake Engineering")
+        assert not author_ok("TESTER") and not author_ok("CRB")
+        assert file_hints(Path("2014-structural-analysis-of-columns - L012.pdf"))==("structural analysis of columns","2014")
+        longname=filename(dict(demo,Title="Engineering "*35),"Author - Year - Title",True)
+        assert longname.endswith("Engineering - L001.pdf"), longname
+        img,total=render_page(scanned,0,350)
+        assert total==1 and img.width>=349
+        batch=[[str(src),str(renamed),sample["Digest"]]]
+        saved=d/"state.json"
+        write_state(saved,[sample],[batch])
+        data,undo_stack=read_state(saved)
+        src.write_bytes(b"occupied")
+        assert restore_batch(data,undo_stack[0]) and src.read_bytes()==b"occupied"
+        src.unlink()
+        assert not restore_batch(data,undo_stack[0]) and data[0]["Location"]==str(src)
+        sample["Location"]=str(src)
+        saved_provider=external_records
+        def fake(source,title):
+            if source=="OpenAlex": raise OSError("Unavailable")
+            yield dict(demo,Title=title,DOI="10.1234/test")
+        external_records=fake
+        probe=dict(demo,Title="Testing a secondary bibliographic lookup",Status="Review")
+        fallback(probe,[probe["Title"]],["10.1234/test"],"")
+        assert probe["Provider"]=="Semantic Scholar" and probe["Use"]
+        external_records=saved_provider
+
     checks=[s+": "+cite(demo,s) for s in styles]
     assert all("sample paper" in x.lower() for x in checks),checks
 
@@ -437,6 +685,149 @@ keep=tk.BooleanVar(value=True)
 pattern=tk.StringVar(value="Author - Year - Title")
 fmt=tk.StringVar(value="APA")
 status=tk.StringVar(value="Add one PDF, several PDFs or a folder. Only matched papers are checked automatically.")
+
+view=tk.StringVar(value="All papers")
+history=[]
+state_path=Path(os.getenv("LOCALAPPDATA") or Path.home())/"PaperShelf"/"library-v3.json"
+def persist():
+    if "--check" in sys.argv: return
+    try: write_state(state_path,rows,history)
+    except Exception as e: mb.showerror("Unable to save library",str(e))
+def close_app():
+    if busy: return mb.showinfo("PaperShelf","Wait for processing to finish.")
+    persist()
+    root.destroy()
+def visible(r):
+    return {"All papers":True,"Checked":r["Use"],"Needs review":needs_review(r),
+            "Duplicates":bool(r.get("Duplicate")),"Matched":bool(r.get("Provider")),
+            "Processed":r["Status"] in ("Renamed","Copied"),"OCR":bool(r.get("OCR"))}[view.get()]
+def filter_rows(*_):
+    if busy: return
+    old=current()
+    for i,r in enumerate(rows):
+        if visible(r): tree.move(str(i),"","end")
+        else: tree.detach(str(i))
+    ids=tree.get_children()
+    if ids:
+        key=str(old) if str(old) in ids else ids[0]
+        tree.selection_set(key)
+        tree.see(key)
+    else:
+        tree.selection_remove(*tree.selection())
+        preview.configure(state="normal")
+        preview.delete("1.0","end")
+        preview.configure(state="disabled")
+        citation.delete("1.0","end")
+    status.set(f"{len(ids)} shown. File actions include all checked rows across filters.")
+def retry():
+    pending=[(i,r.copy()) for i,r in enumerate(rows) if needs_review(r)]
+    if not pending: return mb.showinfo("Retry","No unresolved papers.")
+    use,ocr=online.get(),ocr_enabled.get()
+    def work():
+        crossref.cache_clear()
+        for number,(i,old) in enumerate(pending,1):
+            events.put(("progress",f"Retrying {number} of {len(pending)}"))
+            new=scan(Path(old["Location"]),use,ocr)
+            if new.get("Digest") and (new.get("Use") or not old.get("Provider")):
+                new["Source"]=old["Source"]
+                events.put(("replace",(i,new)))
+        return f"Retried {len(pending)} papers. Check Needs review for unresolved items."
+    task(work)
+def undo():
+    if not history: return mb.showinfo("Undo","No PaperShelf 3 renames to undo.")
+    batch=history[-1]
+    if not mb.askyesno("Restore filenames",f"Restore {len(batch)} filenames from the last rename? Changed files and occupied names will be skipped.\n\n"+"\n".join(Path(x[0]).name for x in batch[:4])): return
+    def work():
+        errors=restore_batch(rows,batch)
+        if not batch: history.pop()
+        if errors: raise RuntimeError("Skipped files remain available for retry.\n"+"\n".join(errors[:8]))
+        return "Original filenames restored. Export a fresh catalogue for updated paths."
+    task(work)
+def show_pdf(index=None):
+    from PIL import ImageTk
+    i=current() if index is None else index
+    if i is None or busy: return
+    path=Path(rows[i]["Location"])
+    parent=root.grab_current() or root
+    win=tk.Toplevel(parent)
+    def dismiss(*_):
+        win.destroy()
+        if parent!=root: parent.grab_set()
+    win.protocol("WM_DELETE_WINDOW",dismiss)
+    win.title("Preview  /  "+path.name)
+    win.geometry(f"{min(px(830),root.winfo_screenwidth()-60)}x{min(px(850),root.winfo_screenheight()-100)}")
+    win.transient(root)
+    win.grab_set()
+    top=ttk.Frame(win)
+    top.pack(fill="x",pady=6)
+    info=tk.StringVar()
+    canvas=tk.Canvas(win,bg="#344755",highlightthickness=0)
+    for orient,side,axis in [("vertical","right","y"),("horizontal","bottom","x")]:
+        scroll=ttk.Scrollbar(win,orient=orient,command=getattr(canvas,axis+"view"))
+        scroll.pack(side=side,fill=axis)
+        canvas.configure(**{axis+"scrollcommand":scroll.set})
+    canvas.pack(fill="both",expand=True)
+    n,total,zoom=0,1,1
+    def draw(delta=0,factor=1):
+        nonlocal n,total,zoom
+        n=max(0,min(n+delta,total-1))
+        zoom=max(.45,min(3,zoom*factor))
+        try:
+            pic,total=render_page(path,n,max(350,canvas.winfo_width()-10)*zoom)
+            canvas.photo=ImageTk.PhotoImage(pic)
+            canvas.delete("all")
+            canvas.create_image(5,5,image=canvas.photo,anchor="nw")
+            canvas.configure(scrollregion=(0,0,pic.width+10,pic.height+10))
+            canvas.yview_moveto(0)
+            info.set(f"Page {n+1} of {total}    {zoom:.0%}")
+        except Exception as e: info.set(str(e)[:80])
+    for label,fn in [("Previous",lambda:draw(-1)),("Next",lambda:draw(1)),("−",lambda:draw(0,.8)),("+",lambda:draw(0,1.25))]:
+        button(top,label,fn)
+    ttk.Label(top,textvariable=info).pack(side="left",padx=10)
+    win.bind("<MouseWheel>",lambda e:canvas.yview_scroll(-int(e.delta/120),"units"))
+    win.bind("<Escape>",dismiss)
+    win.update_idletasks()
+    draw()
+def review_duplicates():
+    duplicates(rows)
+    pairs=[(int(r["Duplicate"].split("#")[1])-1,i) for i,r in enumerate(rows) if r.get("Duplicate")]
+    if not pairs: return mb.showinfo("Duplicates","No duplicate records found.")
+    win=tk.Toplevel(root)
+    win.title("Review duplicates")
+    win.transient(root)
+    win.grab_set()
+    ttk.Label(win,text="Compare files and choose which to include. Both files stay on disk.",padding=12).pack()
+    listing=tk.Listbox(win,width=95,height=8,exportselection=False,font=("Segoe UI",10))
+    listing.pack(fill="both",expand=True,padx=12)
+    for a,b in pairs: listing.insert("end",f"  #{b+1}    {rows[b]['Duplicate']}    /    {Path(rows[b]['Location']).name}")
+    details=tk.Text(win,height=10,width=90,wrap="word",font=("Segoe UI",10),padx=10,pady=6)
+    details.pack(fill="both",expand=True,padx=12,pady=8)
+    def pair(): return pairs[(listing.curselection() or [0])[0]]
+    def compare(*_):
+        details.configure(state="normal")
+        details.delete("1.0","end")
+        for i in pair():
+            r=rows[i]
+            details.insert("end",f"#{i+1}   {'Checked' if r['Use'] else 'Excluded'}   {r['Title']}\n{r['Location']}\n{r['DOI']}   {r['Status']}\n\n")
+        details.configure(state="disabled")
+    def choose(side):
+        a,b=pair()
+        for x,y in pairs:
+            if x==a: rows[y]["Use"]=False
+        rows[a]["Use"]=side==0
+        rows[b]["Use"]=side==1
+        redraw()
+        compare()
+        persist()
+    tools=ttk.Frame(win)
+    tools.pack(pady=8)
+    for name,cmd in [("View first",lambda:show_pdf(pair()[0])),("View second",lambda:show_pdf(pair()[1])),("Use first",lambda:choose(0)),("Use second",lambda:choose(1)),("Exclude group",lambda:choose(-1))]:
+        button(tools,name,cmd)
+    listing.bind("<<ListboxSelect>>",compare)
+    listing.selection_set(0)
+    compare()
+
+
 def frame():
     x=ttk.Frame(root)
     x.pack(fill="x",padx=16,pady=4)
@@ -458,6 +849,7 @@ def refresh(i):
 def redraw(*args):
     duplicates(rows)
     for i in range(len(rows)): refresh(i)
+    filter_rows()
     select()
 def select(*args):
     i=current()
@@ -465,7 +857,7 @@ def select(*args):
     r=rows[i]
     preview.configure(state="normal")
     preview.delete("1.0","end")
-    for name,value in [("New name",r["Proposed"]),("Original",Path(r["Source"]).name),("File",r["Location"]),("Authors",r["Authors"]),("DOI",("Unverified   " if r.get("Unverified") else "")+r["DOI"] or ("Unverified   "+r.get("Detected",""))),("Status",r["Status"]),("OCR",r.get("OCR","Off / not needed")),("Scan text",r.get("Excerpt",""))]:
+    for name,value in [("New name",r["Proposed"]),("Original",Path(r["Source"]).name),("File",r["Location"]),("Authors",r["Authors"]),("DOI",("Unverified   " if r.get("Unverified") else "")+r["DOI"] or ("Unverified   "+r.get("Detected",""))),("Status",r["Status"]),("Provider",r.get("Provider","Local")),("Notes",r.get("Notes","")),("OCR",r.get("OCR","Off / not needed")),("Scan text",r.get("Excerpt",""))]:
         preview.insert("end",name+"\t","key")
         preview.insert("end",value+"\n")
     preview.configure(state="disabled")
@@ -488,12 +880,14 @@ def poll():
                 duplicates(rows)
                 refresh(len(rows)-1)
                 if len(rows)==1: tree.selection_set('0')
+            elif k=="replace": rows[v[0]]=v[1]
             elif k=="progress": status.set(v)
             else:
                 busy=False
                 redraw()
                 select()
                 status.set(v)
+                persist()
                 if k=="error": mb.showerror("PaperShelf",v)
                 elif v.startswith("Saved"): mb.showinfo("PaperShelf",v)
     except queue.Empty: pass
@@ -504,6 +898,8 @@ def add(folder):
         if not d: return
         paths=sorted(p for p in Path(d).glob("*.pdf") if p.is_file())
     else: paths=list(map(Path,fd.askopenfilenames(filetypes=[("PDF papers","*.pdf")])))
+    view.set("All papers")
+    filter_rows()
     seen={Path(r[k]) for r in rows for k in ("Source","Location")}
     paths=[p for p in paths if p not in seen]
     use=online.get()
@@ -521,6 +917,7 @@ def toggle(e):
         r=rows[int(i)]
         r["Use"]=not r["Use"]
         refresh(int(i))
+        filter_rows()
 def edit(*args):
     i=current()
     if busy or i is None: return
@@ -558,7 +955,9 @@ def edit(*args):
     def accept():
         if not inputs["Title"].get().strip(): return mb.showwarning("Title","Enter the title.",parent=win)
         r.update({k:v.get().strip() for k,v in inputs.items()},Use=True,Status="Reviewed",Unverified=False)
+        r["Provider"]="Manual"
         redraw()
+        persist()
         win.destroy()
     ttk.Button(win,text="Fetch DOI from Crossref",command=fetch).grid(row=11,column=0,padx=8,pady=10)
     ttk.Button(win,text="Save details and include",command=accept).grid(row=11,column=1)
@@ -567,6 +966,8 @@ def apply(mode):
     selected=[r for r in rows if r["Use"]]
     if mode and (not selected or any(not r["Title"] for r in selected)):
         return mb.showwarning("Review","Check at least one paper and give each checked paper a title.")
+    if mode and any(not visible(r) for r in selected):
+        if not mb.askyesno("Filtered papers",f"Include all {len(selected)} checked files, including hidden rows?"): return
     if mode and any(r.get("Duplicate") for r in selected):
         if not mb.askyesno("Duplicates","Some checked papers appear more than once. Include the checked duplicates?"): return
     if mode==2:
@@ -580,20 +981,27 @@ def apply(mode):
     for r in rows: r["Plan"]=r["Proposed"]
     def work():
         count=0
+        batch=[]
         if mode:
             for r in selected:
                 try:
                     p=save_pdf(dict(r,Proposed=r["Plan"]),folder,mode==2)
+                    if mode==2 and Path(r["Location"])!=p:
+                        if not batch: history.append(batch)
+                        batch.append([r["Location"],str(p),r["Digest"]])
                     r.update(Location=str(p),Status="Renamed" if mode==2 else "Copied",Use=False)
                     count+=1
                 except Exception as e: r["Status"]="Failed: "+str(e)
+                if mode==2: write_state(state_path,rows,history)
         events.put(("progress","Writing catalogue and references..."))
         dest=catalogue([dict(r,Proposed=r["Plan"]) for r in rows],folder)
         return "Saved Excel, CSV and Zotero files in\n"+str(dest)+(f"\n{count} of {len(selected)} PDFs processed. See Status for details." if mode else "")
     task(work)
 def clear():
-    tree.delete(*tree.get_children())
+    if rows and not mb.askyesno("Clear library","Remove all records from this local library? PDFs and undo history will remain."): return
+    tree.delete(*(str(i) for i in range(len(rows))))
     rows.clear()
+    persist()
     citation.delete("1.0","end")
     preview.configure(state="normal")
     preview.delete("1.0","end")
@@ -613,7 +1021,7 @@ def find_next(*_):
     start=current()
     for offset in range(len(rows)):
         i=((start+1 if start is not None else 0)+offset)%len(rows)
-        if term in " ".join(str(v) for v in rows[i].values()).casefold():
+        if visible(rows[i]) and term in " ".join(str(v) for v in rows[i].values()).casefold():
             tree.selection_set(str(i))
             tree.see(str(i))
             return
@@ -622,14 +1030,14 @@ head=tk.Frame(root,bg="#103647")
 head.pack(fill="x")
 counts=tk.StringVar(value="0 papers")
 tk.Label(head,text="PaperShelf",bg="#103647",fg="white",font=("Segoe UI",18,"bold"),pady=9).pack(side="left",padx=18)
-tk.Label(head,text="LIBRARY    /    2.1",bg="#103647",fg="#93ded2",font=("Segoe UI",10,"bold")).pack(side="left")
+tk.Label(head,text="LIBRARY    /    3.0",bg="#103647",fg="#93ded2",font=("Segoe UI",10,"bold")).pack(side="left")
 tk.Label(head,textvariable=counts,bg="#103647",fg="white",font=("Segoe UI",10)).pack(side="right",padx=18)
 bar=frame()
 button(bar,"Add PDFs",lambda:add(False),True)
 button(bar,"Add folder",lambda:add(True))
-button(bar,"Clear list",clear)
+button(bar,"Clear library",clear)
 ttk.Checkbutton(bar,text="Auto OCR (English)",variable=ocr_enabled).pack(side="left",padx=6)
-ttk.Checkbutton(bar,text="Crossref (sends DOI or title)",variable=online).pack(side="left",padx=12)
+ttk.Checkbutton(bar,text="Online lookup (DOI / title)",variable=online).pack(side="left",padx=12)
 bar=frame()
 ttk.Label(bar,text="Filename   ").pack(side="left")
 combo=ttk.Combobox(bar,textvariable=pattern,state="readonly",width=32,values=["Author - Year - Title","Year - Author - Title","Title - Year","Author - Year - Title - DOI","Year - DOI - Title"])
@@ -643,6 +1051,15 @@ entry.pack(side="left")
 entry.bind("<Return>",find_next)
 button(bar,"Next",find_next)
 root.bind("<Control-f>",lambda e:entry.focus_set())
+bar=frame()
+ttk.Label(bar,text="Show  ").pack(side="left")
+filters=ttk.Combobox(bar,textvariable=view,values=["All papers","Needs review","Matched","Duplicates","Checked","Processed","OCR"],state="readonly",width=16)
+filters.pack(side="left",padx=5)
+filters.bind("<<ComboboxSelected>>",filter_rows)
+button(bar,"Retry unresolved",retry)
+button(bar,"Review duplicates",review_duplicates)
+button(bar,"Undo rename",undo)
+ttk.Label(bar,text="Drag column edges to resize").pack(side="right")
 bottom=ttk.Frame(root)
 bottom.pack(side="bottom",fill="x",padx=16,pady=10)
 preview=tk.Text(bottom,height=4,wrap="word",font=("Segoe UI",10),tabs=(px(100),),bg="#e5eff3",fg="#163449",padx=10,pady=5,relief="flat",state="disabled")
@@ -653,20 +1070,21 @@ scrollpreview.place(relx=1,anchor="ne",height=px(82))
 preview.pack(fill="x",padx=(0,18))
 bar=ttk.Frame(bottom)
 bar.pack(fill="x",pady=5)
+button(bar,"Preview",show_pdf,True)
 button(bar,"Open PDF",openpdf)
 button(bar,"Edit details",edit)
 combo=ttk.Combobox(bar,textvariable=fmt,state="readonly",width=14,values=list(styles))
 combo.pack(side="left",padx=8)
 combo.bind("<<ComboboxSelected>>",select)
 button(bar,"Copy citation",copy)
-citation=tk.Text(bottom,height=3,wrap="word",font=("Segoe UI",10),relief="flat",padx=8,pady=5)
+citation=tk.Text(bottom,height=2,wrap="word",font=("Segoe UI",10),relief="flat",padx=8,pady=5)
 citation.pack(fill="x")
 bar=ttk.Frame(bottom)
 bar.pack(fill="x",pady=8)
 button(bar,"Copy checked to folder",lambda:apply(1),True)
 button(bar,"Rename checked in place",lambda:apply(2))
 button(bar,"Export Excel catalogue",lambda:apply(0))
-ttk.Label(bottom,textvariable=status,wraplength=820).pack(anchor="w")
+ttk.Label(bottom,textvariable=status,wraplength=px(1100)).pack(anchor="w")
 box=ttk.Frame(root)
 box.pack(fill="both",expand=True,padx=16,pady=6)
 cols=["Use","#","Status","Year","Proposed filename","Original filename","Current location"]
@@ -675,7 +1093,7 @@ tree.tag_configure("duplicate",background="#fff0d3")
 tree.tag_configure("odd",background="#f3f8fa")
 for k,w in zip(cols,[50,45,160,65,480,340,420]):
     tree.heading(k,text=k)
-    tree.column(k,width=px(w),minwidth=px(42),anchor='center' if w<100 else 'w')
+    tree.column(k,width=px(w),minwidth=px(42),stretch=False,anchor='center' if w<100 else 'w')
 for orient,side,axis in [("vertical","right","y"),("horizontal","bottom","x")]:
     scroll=ttk.Scrollbar(box,orient=orient,command=getattr(tree,axis+"view"))
     scroll.pack(side=side,fill=axis)
@@ -684,7 +1102,7 @@ tree.pack(fill="both",expand=True)
 tree.bind("<<TreeviewSelect>>",select)
 tree.bind("<Button-1>",toggle)
 tree.bind("<Double-1>",edit)
-root.protocol("WM_DELETE_WINDOW",lambda: mb.showinfo("PaperShelf","Wait for processing to finish.") if busy else root.destroy())
+root.protocol("WM_DELETE_WINDOW",close_app)
 if "--check" in sys.argv:
     root.withdraw()
     rows.append(sample)
@@ -695,9 +1113,34 @@ if "--check" in sys.argv:
     search.set("Sample paper")
     find_next()
     assert current()==0
+    view.set("Duplicates")
+    filter_rows()
+    assert not tree.get_children()
+    view.set("All papers")
+    filter_rows()
+    assert tree.get_children()==("0",)
     root.update()
     root.destroy()
     Path(sys.argv[-1]).write_text("\n".join(checks),encoding="utf-8")
 else:
+    if os.name=="nt":
+        import msvcrt
+        state_path.parent.mkdir(parents=True,exist_ok=True)
+        lock=(state_path.parent/"active.lock").open("a+b")
+        try: msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        except OSError:
+            mb.showwarning("PaperShelf","The library is already in use. Close the other window before restarting.")
+            sys.exit()
+    if state_path.exists():
+        try:
+            rows,history=read_state(state_path)
+            for r in rows:
+                if not Path(r["Location"]).is_file(): r.update(Status="Missing file",Use=False)
+            redraw()
+            status.set(f"Reopened {len(rows)} papers. Library saved locally. Online lookup uses Crossref, OpenAlex and Semantic Scholar.")
+        except Exception as e:
+            mb.showerror("Library unavailable",str(e))
+            sys.exit(1)
     poll()
     root.mainloop()
+
