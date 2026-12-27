@@ -18,7 +18,7 @@ jobs:
           python-version: '3.12'
           architecture: x64
       - name: Install build dependencies
-        run: python -m pip install "pypdf[crypto]>=6,<8" "pyinstaller>=6.12,<7" "citeproc-py>=0.8,<1" citeproc-py-styles openpyxl pillow tesserocr==2.13.0 pypdfium2==5.16.1
+        run: python -m pip install "pypdf[crypto]>=6,<8" "pyinstaller>=6.12,<7" "citeproc-py>=0.8,<1" citeproc-py-styles openpyxl pillow tesserocr==2.13.0 pypdfium2==5.16.1 pdfplumber==0.11.9
       - name: Prepare local English OCR
         run: |
           New-Item -ItemType Directory tessdata
@@ -32,7 +32,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Source checks failed" }
           Get-Content checks.txt
       - name: Build executable
-        run: python -m PyInstaller --onefile --windowed --collect-all citeproc --collect-all citeproc_styles --collect-all pypdfium2_raw --collect-all tesserocr --add-binary "tesserocr.libs/*.dll:tesserocr.libs" --add-data "tessdata:tessdata" PaperShelf.py
+        run: python -m PyInstaller --onefile --windowed --collect-all citeproc --collect-all citeproc_styles --collect-all pdfminer --collect-all pypdfium2_raw --collect-all tesserocr --add-binary "tesserocr.libs/*.dll:tesserocr.libs" --add-data "tessdata:tessdata" PaperShelf.py
       - name: Test packaged application
         run: |
           $proc = Start-Process -FilePath .\dist\PaperShelf.exe -ArgumentList '--check packaged.txt' -PassThru -Wait
@@ -62,8 +62,8 @@ jobs:
         run: |
           set -eu
           sha256sum PaperShelf.exe > SHA256SUMS.txt
-          gh release create v3.0.0 PaperShelf.exe SHA256SUMS.txt --target "$GITHUB_SHA" --title "PaperShelf 3.0 for Windows x64" --notes "Download PaperShelf.exe and run on 64-bit Windows. Python is bundled. This executable is unsigned. Start with Copy checked to folder and review matches before renaming. Automatic matching sends detected DOIs or document titles to Crossref, OpenAlex and Semantic Scholar when enabled. English OCR uses Tesseract locally for scanned papers. New in 3.0: local library, undo for new in-place renames, deep scanning, automatic retries, PDF preview, status filters and duplicate review. Check metadata before renaming."
+          gh release create v3.1.0 PaperShelf.exe SHA256SUMS.txt --target "$GITHUB_SHA" --title "PaperShelf 3.1 for Windows x64" --notes "Download PaperShelf.exe and run on 64-bit Windows. Python is bundled. This executable is unsigned. Start with Copy checked to folder and review matches before renaming. Automatic matching sends detected DOIs or document titles to Crossref, OpenAlex and Semantic Scholar when enabled. English OCR uses Tesseract locally for scanned papers. New in 3.1: import a trusted 2.1 catalogue, preview and restore eligible previous renames, search by topic or author, identify building standards, and export bulk citations or Markdown with tables and figure OCR. Check metadata before renaming."
           mkdir verify
-          curl -fLsS --retry 4 --retry-all-errors "https://github.com/$GH_REPO/releases/download/v3.0.0/PaperShelf.exe" -o verify/PaperShelf.exe
+          curl -fLsS --retry 4 --retry-all-errors "https://github.com/$GH_REPO/releases/download/v3.1.0/PaperShelf.exe" -o verify/PaperShelf.exe
           cmp PaperShelf.exe verify/PaperShelf.exe
           cat SHA256SUMS.txt
